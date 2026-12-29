@@ -88,7 +88,11 @@ final class ExplorerTree {
         if (start != 0) {
             text.append('\n');
         }
-        text.repeat("  ", Math.max(0, depth));
+        // TeaVM 0.17.0 does not support StringBuilder.repeat.
+        //noinspection StringRepeatCanBeUsed
+        for (var i = 0; i < depth; i++) {
+            text.append("  ");
+        }
         if (appendLabel(text, node, functionChild, limit)) {
             var range = node.range();
             var from = range.startPoint();
