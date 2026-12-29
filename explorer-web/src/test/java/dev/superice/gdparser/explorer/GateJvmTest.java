@@ -9,7 +9,11 @@ import dev.superice.gdparser.frontend.ast.FunctionDeclaration;
 import dev.superice.gdparser.frontend.ast.LiteralExpression;
 import dev.superice.gdparser.frontend.ast.PassStatement;
 import dev.superice.gdparser.frontend.ast.Point;
+import dev.superice.gdparser.frontend.ast.PropertyAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyReferenceAccessor;
 import dev.superice.gdparser.frontend.ast.Range;
+import dev.superice.gdparser.frontend.ast.ReturnStatement;
 import dev.superice.gdparser.frontend.ast.VariableDeclaration;
 import dev.superice.gdparser.frontend.cst.CstIssueKind;
 import dev.superice.gdparser.frontend.gdscript.DiagnosticCodes;
@@ -29,6 +33,33 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class GateJvmTest {
     private final GdScriptParserFacade parser = new GdScriptParserFacade();
+
+    @Test
+    void propertiesKeepTheirDeclaredOrderAndSurviveAMissingMemberName() {
+        var references = parser.parse(GateCases.PROPERTY_REFERENCES);
+        assertEquals(List.of(), references.diagnostics());
+        assertEquals(List.of("x", "y"), variableNames(references));
+        var x = assertInstanceOf(VariableDeclaration.class, references.ast().statements().getFirst());
+        assertEquals(List.of("a", "b"), x.accessors().stream()
+                .map(a -> assertInstanceOf(PropertyReferenceAccessor.class, a).target().name()).toList());
+
+        var blocks = parser.parse(GateCases.PROPERTY_BLOCKS);
+        assertEquals(List.of(), blocks.diagnostics());
+        assertEquals(List.of("p", "after"), variableNames(blocks));
+        var p = assertInstanceOf(VariableDeclaration.class, blocks.ast().statements().getFirst());
+        assertEquals(List.of(PropertyAccessor.Kind.SET, PropertyAccessor.Kind.GET),
+                p.accessors().stream().map(PropertyAccessor::kind).toList());
+        assertEquals("v", assertInstanceOf(PropertyBlockAccessor.class, p.accessors().getFirst()).parameter().name());
+
+        var damaged = parser.parse(GateCases.PROPERTY_RECOVERY);
+        assertEquals(List.of(DiagnosticCodes.ATTRIBUTE_MISSING_NAME), codes(damaged));
+        assertEquals(List.of("p", "after"), variableNames(damaged));
+        var property = assertInstanceOf(VariableDeclaration.class, damaged.ast().statements().getFirst());
+        var getter = assertInstanceOf(PropertyBlockAccessor.class, property.accessors().getFirst());
+        assertInstanceOf(ReturnStatement.class, getter.body().statements().getFirst());
+        var setter = assertInstanceOf(PropertyBlockAccessor.class, property.accessors().getLast());
+        assertInstanceOf(PassStatement.class, setter.body().statements().getFirst());
+    }
 
     @Test
     void keepsTheValidFunctionAndTheTwoSiblingsOfAnIncompleteDeclaration() {

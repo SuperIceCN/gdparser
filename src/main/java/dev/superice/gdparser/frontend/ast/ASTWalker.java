@@ -82,6 +82,8 @@ public final class ASTWalker {
             case LambdaExpression lambdaExpression -> handler.handleLambdaExpression(lambdaExpression);
             case LiteralExpression literalExpression -> handler.handleLiteralExpression(literalExpression);
             case Parameter parameter -> handler.handleParameter(parameter);
+            case PropertyReferenceAccessor reference -> handler.handlePropertyReferenceAccessor(reference);
+            case PropertyBlockAccessor block -> handler.handlePropertyBlockAccessor(block);
             case PatternBindingExpression patternBindingExpression ->
                     handler.handlePatternBindingExpression(patternBindingExpression);
             case PreloadExpression preloadExpression -> handler.handlePreloadExpression(preloadExpression);

@@ -69,6 +69,16 @@ class GdCompletionContextTest {
     }
 
     @Test
+    void propertyAccessorsKeepOrdinaryMemberIdentifierAndCallContexts() {
+        assertCase(member("var p:\n\tget: return self.na|", "na", "self"));
+        assertCase(member("var p:\n\tset(v): self.| = v", "", "self"));
+        assertCase(plain("var p: get = rea|", IDENTIFIER, "rea"));
+        assertCase(plain("var p:\n\tget:\n\t\treturn f(|)", CALL_ARGUMENT, ""));
+        assertCase(plain("var p:\n\tget:\n\t\treturn f(|", CALL_ARGUMENT, ""));
+        assertCase(member("# 中文\r\nvar 数量:\r\n\tset(值): 值.宽|度 = 1", "宽度", "值"));
+    }
+
+    @Test
     void legacy02CompleteMemberWithCursorInsideName() {
         assertCase(member("func f():\n\tvar x = node.pa|r\n\tpass", "par", "node"));
     }

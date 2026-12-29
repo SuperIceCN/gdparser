@@ -25,6 +25,8 @@ import dev.superice.gdparser.frontend.ast.MissingAttributeStep;
 import dev.superice.gdparser.frontend.ast.Node;
 import dev.superice.gdparser.frontend.ast.Parameter;
 import dev.superice.gdparser.frontend.ast.PassStatement;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyReferenceAccessor;
 import dev.superice.gdparser.frontend.ast.ReturnStatement;
 import dev.superice.gdparser.frontend.ast.SignalStatement;
 import dev.superice.gdparser.frontend.ast.SourceFile;
@@ -86,6 +88,8 @@ final class ExplorerTree {
         if (start != 0) {
             text.append('\n');
         }
+        // TeaVM 0.17.0 does not support StringBuilder.repeat.
+        //noinspection StringRepeatCanBeUsed
         for (var i = 0; i < depth; i++) {
             text.append("  ");
         }
@@ -130,6 +134,8 @@ final class ExplorerTree {
             case VariableDeclaration n -> {
                 return appendField(text.append("VariableDeclaration"), " name=", n.name(), limit);
             }
+            case PropertyReferenceAccessor n -> text.append("PropertyReferenceAccessor kind=").append(n.kind().name());
+            case PropertyBlockAccessor n -> text.append("PropertyBlockAccessor kind=").append(n.kind().name());
             case Parameter n -> {
                 return appendField(text.append("Parameter"), " name=", n.name(), limit);
             }

@@ -5,6 +5,9 @@ import java.util.List;
 final class GateCases {
     static final String VALID = "func f():\n\tpass\n";
     static final String INCOMPLETE = "var a = \nvar b = 2\n";
+    static final String PROPERTY_REFERENCES = "var x: int: get = a, set = b\nvar y = 2\n";
+    static final String PROPERTY_BLOCKS = "var p:\n\tset(v): p = v\n\tget(): return p\nvar after = 1\n";
+    static final String PROPERTY_RECOVERY = "var p:\n\tget: return a.\n\tset(v): pass\nvar after = 1\n";
     static final String CRLF_EMOJI = "func f():\r\n\tvar x = \"😀中\" +";
     static final String LONE_SURROGATE = "var x = \"\uD800\" +";
     static final String CONTROL_START = "var \u0001x = 1\n";
@@ -28,6 +31,9 @@ final class GateCases {
         return List.of(
                 new Sample("valid-function", VALID),
                 new Sample("incomplete-declaration", INCOMPLETE),
+                new Sample("property-references", PROPERTY_REFERENCES),
+                new Sample("property-blocks", PROPERTY_BLOCKS),
+                new Sample("property-recovery", PROPERTY_RECOVERY),
                 new Sample("exact-crlf-cjk-emoji", CRLF_EMOJI),
                 new Sample("lone-surrogate", LONE_SURROGATE),
                 new Sample("control-identifier-start", CONTROL_START),

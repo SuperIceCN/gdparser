@@ -15,6 +15,22 @@ class AstCollectionFreezeTest {
     private static final Range RANGE = new Range(0, 0, new Point(0, 0), new Point(0, 0));
 
     @Test
+    void variableFreezesBothPropertyLists() {
+        var getter = new PropertyReferenceAccessor(PropertyAccessor.Kind.GET, new IdentifierExpression("read", RANGE), RANGE);
+        var accessors = new ArrayList<PropertyAccessor>(List.of(getter));
+        var annotations = new ArrayList<>(List.of(new AnnotationStatement("export", List.of(), RANGE)));
+        var variable = new VariableDeclaration(DeclarationKind.VAR, "x", null, null, false,
+                "variable_statement", RANGE, annotations, accessors);
+        annotations.clear();
+        accessors.clear();
+        assertEquals(List.of(getter), variable.accessors());
+        assertEquals(1, variable.recoveryAnnotations().size());
+        assertThrows(UnsupportedOperationException.class, () -> variable.accessors().clear());
+        assertThrows(UnsupportedOperationException.class, () -> variable.recoveryAnnotations().clear());
+        assertThrows(UnsupportedOperationException.class, () -> variable.getChildren().clear());
+    }
+
+    @Test
     void sourceFileShouldFreezeStatements() {
         var statements = new ArrayList<Statement>();
         statements.add(new PassStatement(RANGE));

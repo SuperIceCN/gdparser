@@ -243,6 +243,14 @@ public interface ASTNodeHandler {
         return handleNode(node);
     }
 
+    default FrontendASTTraversalDirective handlePropertyReferenceAccessor(PropertyReferenceAccessor node) {
+        return handleNode(node);
+    }
+
+    default FrontendASTTraversalDirective handlePropertyBlockAccessor(PropertyBlockAccessor node) {
+        return handleNode(node);
+    }
+
     default FrontendASTTraversalDirective handleTypeRef(TypeRef node) {
         return handleNode(node);
     }

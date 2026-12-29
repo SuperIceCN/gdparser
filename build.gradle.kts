@@ -6,7 +6,7 @@ plugins {
 }
 
 val defaultProjectGroup = "dev.superice"
-val defaultProjectVersion = "0.8.0"
+val defaultProjectVersion = "0.8.1"
 val requestedGroup = findProperty("group")?.toString()
 val requestedVersion = findProperty("version")?.toString()
 
@@ -21,7 +21,6 @@ version = when {
     else -> requestedVersion
 }
 
-val jetbrainsAnnotationsVersion = "26.0.2"
 
 java {
     toolchain {
@@ -35,8 +34,7 @@ repositories {
 }
 
 dependencies {
-    compileOnly("org.jetbrains:annotations:$jetbrainsAnnotationsVersion")
-    testCompileOnly("org.jetbrains:annotations:$jetbrainsAnnotationsVersion")
+    implementation("org.jetbrains:annotations:24.0.1")
 
     testImplementation(platform("org.junit:junit-bom:5.10.0"))
     testImplementation("org.junit.jupiter:junit-jupiter")

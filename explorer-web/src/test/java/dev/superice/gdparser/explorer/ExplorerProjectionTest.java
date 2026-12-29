@@ -52,6 +52,74 @@ class ExplorerProjectionTest {
     }
 
     @Test
+    void labelsReferenceTargetsAndAccessorBodiesAsChildrenOfTheVariable() {
+        var references = ExplorerProjection.parse(GateCases.PROPERTY_REFERENCES);
+        assertEquals(List.of(
+                "SourceFile",
+                "  VariableDeclaration name=x",
+                "    TypeRef raw=int",
+                "    PropertyReferenceAccessor kind=GET",
+                "      IdentifierExpression name=a",
+                "    PropertyReferenceAccessor kind=SET",
+                "      IdentifierExpression name=b",
+                "  VariableDeclaration name=y",
+                "    LiteralExpression kind=integer raw=2"
+        ), labels(references));
+
+        var parsed = parseRaw(GateCases.PROPERTY_BLOCKS);
+        var blocks = ExplorerProjection.project(parsed, ExplorerProjection.DEFAULT_LIMITS);
+        assertFalse(blocks.treeTruncated());
+        assertEquals(List.of(
+                "SourceFile",
+                "  VariableDeclaration name=p",
+                "    PropertyBlockAccessor kind=SET",
+                "      Parameter name=v",
+                "      Block",
+                "        ExpressionStatement",
+                "          Node",
+                "            IdentifierExpression name=p",
+                "            IdentifierExpression name=v",
+                "    PropertyBlockAccessor kind=GET",
+                "      Block",
+                "        ReturnStatement",
+                "          IdentifierExpression name=p",
+                "  VariableDeclaration name=after",
+                "    LiteralExpression kind=integer raw=1"
+        ), labels(blocks));
+        var throughGetter = ExplorerProjection.project(parsed, limits(20, 10, 1_000));
+        assertTrue(throughGetter.treeTruncated());
+        assertEquals(labels(blocks).subList(0, 10), labels(throughGetter));
+    }
+
+    @Test
+    void damagedGetterShowsMissingStepWithoutHidingTheSetterOrNextMember() {
+        var result = ExplorerProjection.parse(GateCases.PROPERTY_RECOVERY);
+        assertEquals(List.of("parse.attribute.missing_name"),
+                result.diagnostics().stream().map(ExplorerProjection.DiagnosticView::code).toList());
+        var diagnostic = result.diagnostics().getFirst();
+        assertEquals(21, diagnostic.startByte());
+        assertEquals(22, diagnostic.endByte());
+        assertEquals("            MISSING kind=attribute slot=attribute.member [22,22) (1:15..1:15)",
+                result.treeText().lines().filter(line -> line.contains("MISSING")).findFirst().orElseThrow());
+        assertEquals(List.of(
+                "SourceFile",
+                "  VariableDeclaration name=p",
+                "    PropertyBlockAccessor kind=GET",
+                "      Block",
+                "        ReturnStatement",
+                "          AttributeExpression",
+                "            IdentifierExpression name=a",
+                "            MISSING kind=attribute slot=attribute.member",
+                "    PropertyBlockAccessor kind=SET",
+                "      Parameter name=v",
+                "      Block",
+                "        PassStatement",
+                "  VariableDeclaration name=after",
+                "    LiteralExpression kind=integer raw=1"
+        ), labels(result));
+    }
+
+    @Test
     void preservesDiagnosticUtf8RangeAndDistinctZeroWidthMissingMarker() {
         var result = ExplorerProjection.parse("func f():\r\n\tvar x = \"😀中\" +");
 

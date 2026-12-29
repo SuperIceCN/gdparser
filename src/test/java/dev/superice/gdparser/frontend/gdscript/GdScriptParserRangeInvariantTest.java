@@ -15,6 +15,7 @@ import dev.superice.gdparser.frontend.ast.LambdaExpression;
 import dev.superice.gdparser.frontend.ast.MatchStatement;
 import dev.superice.gdparser.frontend.ast.Node;
 import dev.superice.gdparser.frontend.ast.PassStatement;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
 import dev.superice.gdparser.frontend.ast.Range;
 import dev.superice.gdparser.frontend.ast.ReturnStatement;
 import dev.superice.gdparser.frontend.ast.SignalStatement;
@@ -1096,12 +1097,13 @@ class GdScriptParserRangeInvariantTest {
         assertSame(listVar, lexClaimed.recovery().owner());
         assertEquals("variable.initializer", lexClaimed.recovery().facet());
 
-        // 6. Authorized parent-chain fallbacks: property accessor, dropped duplicate params, match/control/extends.
+        // Only discarded children use the authorized parent-chain fallback.
         var propResult = parser.parse("var x:\n\tget:\n\t\tvar y = [1 2]\n");
         var propVar = assertInstanceOf(VariableDeclaration.class, propResult.ast().statements().getFirst());
         var propComma = requireError(propResult, DiagnosticCodes.MISSING_SEPARATOR_COMMA);
-        assertSame(propVar, propComma.recovery().owner());
-        assertEquals("variable.property", propComma.recovery().facet());
+        var getter = assertInstanceOf(PropertyBlockAccessor.class, propVar.accessors().getFirst());
+        assertSame(getter.body().statements().getFirst(), propComma.recovery().owner());
+        assertEquals("variable.initializer", propComma.recovery().facet());
 
         var dupSignal = parser.parse("signal s(a, a = 1)\n");
         var sigNode = assertInstanceOf(SignalStatement.class, dupSignal.ast().statements().getFirst());
@@ -1482,7 +1484,7 @@ class GdScriptParserRangeInvariantTest {
         return reachable;
     }
 
-    private static void assertEnvelope(Node node, java.util.function.Supplier<String> context) {
+    static void assertEnvelope(Node node, java.util.function.Supplier<String> context) {
         for (var child : node.getChildren()) {
             assertEnvelopeEdge(node.range(), child.range(), node, child, context);
             assertEnvelope(child, context);

@@ -43,6 +43,8 @@ import dev.superice.gdparser.frontend.ast.PassStatement;
 import dev.superice.gdparser.frontend.ast.PatternBindingExpression;
 import dev.superice.gdparser.frontend.ast.Point;
 import dev.superice.gdparser.frontend.ast.PreloadExpression;
+import dev.superice.gdparser.frontend.ast.PropertyAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyReferenceAccessor;
 import dev.superice.gdparser.frontend.ast.Range;
 import dev.superice.gdparser.frontend.ast.RecoveredInfixExpression;
 import dev.superice.gdparser.frontend.ast.RecoveryLink;
@@ -610,26 +612,38 @@ class GdScriptParserTest {
     }
 
     // -----------------------------------------------------------------------------------------
-    // Property get/set consumption (no AST, per the AST contract).
+    // Property declarations.
     // -----------------------------------------------------------------------------------------
 
     @Test
-    void propertyReferenceFormIsConsumed() {
+    void propertyReferencesHaveIndependentNamesAndSpans() {
         var ast = cleanAst("var x: int: get = a, set = b\nvar y = 2\n");
         var x = assertInstanceOf(VariableDeclaration.class, ast.statements().getFirst());
         assertEquals("int", requireNotNull(x.type()).sourceText());
         assertNull(x.value());
-        // The declaration range covers the whole property tail, but no accessor nodes exist.
         assertEquals(28, x.range().endByte());
+        assertEquals(2, x.accessors().size());
+        var get = assertInstanceOf(PropertyReferenceAccessor.class, x.accessors().getFirst());
+        var set = assertInstanceOf(PropertyReferenceAccessor.class, x.accessors().getLast());
+        assertEquals(PropertyAccessor.Kind.GET, get.kind());
+        assertEquals(PropertyAccessor.Kind.SET, set.kind());
+        assertEquals(new IdentifierExpression("a", new Range(18, 19, new Point(0, 18), new Point(0, 19))), get.target());
+        assertEquals(new IdentifierExpression("b", new Range(27, 28, new Point(0, 27), new Point(0, 28))), set.target());
+        assertEquals(new Range(12, 19, new Point(0, 12), new Point(0, 19)), get.range());
+        assertEquals(new Range(21, 28, new Point(0, 21), new Point(0, 28)), set.range());
+        assertEquals(List.of(x.type(), get, set), x.getChildren());
+        assertEquals(29, ast.statements().get(1).range().startByte());
         assertInstanceOf(VariableDeclaration.class, ast.statements().get(1));
     }
 
     @Test
-    void propertyInlineBlockFormIsConsumed() {
+    void propertyBlockPreservesTypeAndBothDirections() {
         var ast = cleanAst("var x: int:\n\tget:\n\t\tpass\n\tset(value):\n\t\tpass\nvar y = 2\n");
         var x = assertInstanceOf(VariableDeclaration.class, ast.statements().getFirst());
         assertEquals("int", requireNotNull(x.type()).sourceText());
         assertNull(x.value());
+        assertEquals(List.of(PropertyAccessor.Kind.GET, PropertyAccessor.Kind.SET),
+                x.accessors().stream().map(PropertyAccessor::kind).toList());
         assertInstanceOf(VariableDeclaration.class, ast.statements().get(1));
     }
 
