@@ -21,7 +21,6 @@ version = when {
     else -> requestedVersion
 }
 
-val jetbrainsAnnotationsVersion = "26.0.2"
 
 java {
     toolchain {
@@ -35,8 +34,7 @@ repositories {
 }
 
 dependencies {
-    compileOnly("org.jetbrains:annotations:$jetbrainsAnnotationsVersion")
-    testCompileOnly("org.jetbrains:annotations:$jetbrainsAnnotationsVersion")
+    implementation("org.jetbrains:annotations:15.0")
 
     testImplementation(platform("org.junit:junit-bom:5.10.0"))
     testImplementation("org.junit.jupiter:junit-jupiter")
