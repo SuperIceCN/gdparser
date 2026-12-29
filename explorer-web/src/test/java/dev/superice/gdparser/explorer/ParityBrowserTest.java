@@ -74,7 +74,7 @@ class ParityBrowserTest {
                 report.measurements().stream().map(ParityProgress.Measurement::name).toList());
         assertTrue(report.failures().isEmpty(), () -> outcome.details(moduleBytes));
         assertEquals(KNOWN_CASES, report.knownNames());
-        assertEquals(20, report.matchedCount());
+        assertEquals(23, report.matchedCount());
     }
 
     @ParameterizedTest

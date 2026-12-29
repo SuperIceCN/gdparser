@@ -51,7 +51,7 @@
 ```bash
 ./gradlew :explorer-web:javaToolchains --no-daemon --info --console=plain
 ./gradlew :explorer-web:clean :explorer-web:classes :jar --no-daemon --info --console=plain
-javap -verbose -classpath build/libs/gdparser-0.8.0.jar dev.superice.gdparser.frontend.gdscript.GdScriptParserFacade
+javap -verbose -classpath build/libs/gdparser-0.8.1.jar dev.superice.gdparser.frontend.gdscript.GdScriptParserFacade
 ./gradlew :explorer-web:dependencies --configuration teavmClasspath --no-daemon --info --console=plain
 ./gradlew :explorer-web:generateJavaScript --no-daemon --info --console=plain
 ```

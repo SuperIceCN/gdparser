@@ -48,6 +48,9 @@ import dev.superice.gdparser.frontend.ast.Parameter;
 import dev.superice.gdparser.frontend.ast.PassStatement;
 import dev.superice.gdparser.frontend.ast.PatternBindingExpression;
 import dev.superice.gdparser.frontend.ast.PreloadExpression;
+import dev.superice.gdparser.frontend.ast.PropertyAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyReferenceAccessor;
 import dev.superice.gdparser.frontend.ast.Range;
 import dev.superice.gdparser.frontend.ast.RecoveredInfixExpression;
 import dev.superice.gdparser.frontend.ast.RegionDirectiveStatement;
@@ -175,9 +178,7 @@ public final class GdScriptParser {
     /// Lazy single-pass lexical bracket-balance oracle for cross-line multiline disambiguation.
     private @Nullable BracketBalanceOracle bracketOracle;
     private final RecoveryTransactionTracker recoveryTracker = new RecoveryTransactionTracker();
-    /// Active outer property recovery frame while draining a discarded property accessor suite,
-    /// so inner diagnostics fall back onto the owning `VariableDeclaration`'s `variable.property`
-    /// facet instead of leaking onto unreachable local nodes.
+    /// Both retained and discarded accessors need a fallback for unreachable inner nodes.
     private RecoveryTransactionTracker.@Nullable ProvisionalFrame isolatedFallbackFrame;
     /// Active outer lambda body frame while parsing a lambda suite, so discarded failed inner
     /// statements fall back onto the owning `LambdaExpression`'s `suite.body` facet instead of
@@ -200,7 +201,7 @@ public final class GdScriptParser {
     private final Map<String, Integer> activeWarningIgnoreStarts = new HashMap<>();
     /// Unattached/invalid-level annotations collected inside an isolated property accessor suite
     /// so the owning `VariableDeclaration` retains them as recovery children in source order.
-    private @Nullable List<AnnotationStatement> activePropertyRecoveryAnnotations;
+    private @Nullable PropertyAnnotations activePropertyRecoveryAnnotations;
     /// Start byte of the statement currently being dispatched (see {@link #computeStatementStart}).
     private int statementStartByte;
     /// Start byte of the parameter currently being parsed; the signature loops set this because a
@@ -370,7 +371,7 @@ public final class GdScriptParser {
             if (token.isError()) {
                 leadingPendingSync = true;
                 recoveryTracker.emitError(
-                        token.errorMessage(),
+                        token.errorMessage() != null ? token.errorMessage() : "",
                         tokenRange(token),
                         DiagnosticCodes.LEXICAL_ERROR,
                         RecoveryTransactionTracker.AttributionPolicy.STANDALONE,
@@ -464,7 +465,7 @@ public final class GdScriptParser {
             previousErrorEndLine = token.endLine();
             recoveryTracker.stageLexicalError(
                     targetBatch,
-                    token.errorMessage(),
+                    token.errorMessage() != null ? token.errorMessage() : "",
                     tokenRange(token),
                     DiagnosticCodes.LEXICAL_ERROR,
                     tokenizer.errorLogicalStartLine()
@@ -2838,6 +2839,7 @@ public final class GdScriptParser {
             if (!frame.isBracketed()) {
                 break;
             }
+            Objects.requireNonNull(frame.expectedCloser);
             poisonedBracketOpenerLookups++;
             var entry = new PoisonedBracketFrame(frame, oracle.factFor(frame.openerStartByte));
             chain.addLast(entry);
@@ -2885,6 +2887,7 @@ public final class GdScriptParser {
             var type = current.type();
             var headEntry = chain.getFirst();
             var head = headEntry.frame();
+            Objects.requireNonNull(headEntry.fact());
             var canResume = head != targetFrame && unpushed.isEmpty() && !headEntry.isUnmatched()
                     && current.startByte() <= headEntry.fact().pairedCloserByte();
             // An exact target close ends recovery before the next expression suffix.
@@ -3233,15 +3236,13 @@ public final class GdScriptParser {
         };
     }
 
-    /// Opens an owner context for a facet that may hold a damaged expression. Inside an isolated
-    /// property suite, child frames inherit the owning `variable.property` fallback; inside a
-    /// regular or lambda statement suite, child frames inherit the immediate `suite.body` fallback
-    /// so discarded failed constructs never drop diagnostics.
+    /// Preserve the nearest suite's fallback chain. The outer accessor suite itself falls back
+    /// to the variable if no surviving inner node can own the diagnostic.
     private void pushRecoveryOwner(String facet) {
-        if (isolatedFallbackFrame != null) {
-            recoveryTracker.pushChildFrame(facet, isolatedFallbackFrame, "variable.property");
-        } else if (suiteBodyFallbackFrame != null) {
+        if (suiteBodyFallbackFrame != null) {
             recoveryTracker.pushChildFrame(facet, suiteBodyFallbackFrame, "suite.body");
+        } else if (isolatedFallbackFrame != null) {
+            recoveryTracker.pushChildFrame(facet, isolatedFallbackFrame, "variable.property");
         } else if (lambdaBodyFallbackFrame != null) {
             recoveryTracker.pushChildFrame(facet, lambdaBodyFallbackFrame, "suite.body");
         } else {
@@ -4650,7 +4651,7 @@ public final class GdScriptParser {
     }
 
     private RecoveryTransactionTracker.@NotNull ProvisionalFrame newSuiteLayoutFrame(boolean forLambda) {
-        if (isolatedFallbackFrame == null && forLambda && lambdaBodyFallbackFrame != null) {
+        if (forLambda && lambdaBodyFallbackFrame != null) {
             // The lambda's body frame carries the fallback to its parameter default, if any.
             recoveryTracker.pushChildFrame("suite.body", lambdaBodyFallbackFrame, "suite.body");
         } else {
@@ -4663,22 +4664,19 @@ public final class GdScriptParser {
     /// (semicolon-separated) statement block. Failed statements are skipped; only those count
     /// toward the circuit breaker (`error_count++ > 100`, i.e. the 102nd failure aborts the
     /// suite) — `push_error` alone does not count.
-    private @NotNull Block parseSuite(String context) {
-        return parseSuiteWithLayout(context, false, false).block();
-    }
-
     private @NotNull SuiteResult parseSuiteWithLayout(String context) {
-        return parseSuiteWithLayout(context, false, false);
+        return parseSuiteWithLayout(context, false, false, false);
     }
 
     /// `forLambda` mirrors the vendor's `p_for_lambda`: the loop also stops when a lambda-end is
     /// pending, the closing DEDENT becomes optional in that case, and `lambdaEnded` is raised when
     /// the suite finishes so the enclosing statement ends without a newline token.
     private @NotNull SuiteResult parseSuiteWithLayout(String context, boolean forLambda) {
-        return parseSuiteWithLayout(context, forLambda, false);
+        return parseSuiteWithLayout(context, forLambda, false, false);
     }
 
-    private @NotNull SuiteResult parseSuiteWithLayout(String context, boolean forLambda, boolean consumedNewline) {
+    private @NotNull SuiteResult parseSuiteWithLayout(String context, boolean forLambda, boolean consumedNewline,
+                                                      boolean accessorHeader) {
         // Depth guard: nested control-flow suites recurse via parseStatement. The rejected
         // suite's tokens are not consumed here; the poisoned synchronize() pass that follows
         // (triggered by the enclosing statement's panic-mode tail or the match loop head)
@@ -4687,13 +4685,14 @@ public final class GdScriptParser {
             return new SuiteResult(new Block(List.of(), range(current.startByte(), current.startByte())), null);
         }
         try {
-            return parseSuiteImpl(context, forLambda, consumedNewline);
+            return parseSuiteImpl(context, forLambda, consumedNewline, accessorHeader);
         } finally {
             exitNestingLevel();
         }
     }
 
-    private @NotNull SuiteResult parseSuiteImpl(String context, boolean forLambda, boolean consumedNewline) {
+    private @NotNull SuiteResult parseSuiteImpl(String context, boolean forLambda, boolean consumedNewline,
+                                                boolean accessorHeader) {
         // `previous` cannot be null here: `parse(...)` seeds it with an EMPTY sentinel before
         // parsing starts, `advance()` only assigns non-null tokens returned by `tokenizer.scan()`,
         // and every suite caller has already consumed at least its construct header token.
@@ -4701,7 +4700,8 @@ public final class GdScriptParser {
         RecoveryTransactionTracker.ProvisionalFrame layoutFrame = null;
         if (!consumedNewline && hasSameLogicalLineHeaderLexicalErrors()) {
             RecoveryTransactionTracker.ProvisionalFrame headerTarget;
-            if (isolatedFallbackFrame != null) {
+            // Only the accessor's own header belongs to the variable. Nested suites retain their layout owners.
+            if (accessorHeader) {
                 headerTarget = isolatedFallbackFrame;
             } else {
                 layoutFrame = newSuiteLayoutFrame(forLambda);
@@ -4749,17 +4749,15 @@ public final class GdScriptParser {
         var suiteFrame = pushStructuralFrame(StructuralFrame.nonBracketed(
                 StructuralRole.SUITE, blockStart, suiteLayoutBaseline, multiline, false, context));
         var previousSuiteFallback = suiteBodyFallbackFrame;
-        if (isolatedFallbackFrame == null) {
-            if (forLambda && lambdaBodyFallbackFrame != null) {
-                suiteBodyFallbackFrame = layoutFrame != null ? layoutFrame : lambdaBodyFallbackFrame;
-            } else {
-                if (layoutFrame == null) {
-                    layoutFrame = newSuiteLayoutFrame(forLambda);
-                }
-                suiteBodyFallbackFrame = layoutFrame;
-            }
+        // Even a rejected accessor can retain a lambda through a recovery annotation.
+        // Only final reachability can decide which of these provisional frames survive.
+        if (forLambda && lambdaBodyFallbackFrame != null) {
+            suiteBodyFallbackFrame = layoutFrame != null ? layoutFrame : lambdaBodyFallbackFrame;
         } else {
-            suiteBodyFallbackFrame = null;
+            if (layoutFrame == null) {
+                layoutFrame = newSuiteLayoutFrame(forLambda);
+            }
+            suiteBodyFallbackFrame = layoutFrame;
         }
         var statements = new ArrayList<Statement>();
         var errorCount = 0;
@@ -5353,6 +5351,12 @@ public final class GdScriptParser {
             lambdaEnded = true;
         }
 
+        // A dangling property annotation moves to the variable, but its line-end comment
+        // stays here. The dedent drain below handles only whole-line comments.
+        if (activePropertyRecoveryAnnotations != null && !pendingAnnotations.isEmpty()) {
+            statements.addAll(publishPendingAnnotationPrefix(pendingAnnotations.getLast().statement().range().endByte()));
+            statements.addAll(drainTrailingComments());
+        }
         // Comments in the tail window before the closing dedent belong to this suite only when
         // they are indented into it; dangling annotations flush into the suite's own sequence
         // instead of escaping to an outer member (merged in byte order).
@@ -5362,6 +5366,11 @@ public final class GdScriptParser {
             statements.addAll(drainAnnotations(false));
         }
         var blockEnd = statements.isEmpty() ? blockStart : statements.getLast().range().endByte();
+        // Pending annotations can be published before their target fails. Keep their original
+        // extent, but never expose the same annotation through both the variable and a block.
+        if (activePropertyRecoveryAnnotations != null) {
+            activePropertyRecoveryAnnotations.removeFrom(statements);
+        }
         return new SuiteResult(new Block(List.copyOf(statements), range(blockStart, blockEnd)), layoutFrame);
     }
 
@@ -5558,24 +5567,19 @@ public final class GdScriptParser {
                 }
                 var directiveValid = validateStandaloneDirective(parsed);
                 var drained = publishPendingAnnotationPrefix(ann.range().startByte());
-                if (isolatedFallbackFrame != null) {
-                    if (!directiveValid && activePropertyRecoveryAnnotations != null) {
-                        activePropertyRecoveryAnnotations.add(ann);
-                    }
-                    if (consumeCurrentFramePendingSync() || nestingBudgetExceeded) {
-                        synchronize();
-                    }
-                    return drained.isEmpty()
-                            ? StatementProgress.ConsumedPrefix.INSTANCE
-                            : new StatementProgress.Produced(List.copyOf(drained));
+                if (!directiveValid && activePropertyRecoveryAnnotations != null) {
+                    activePropertyRecoveryAnnotations.add(ann);
+                } else {
+                    bindRecoveryOwner(parsed.targetFrame(), ann);
+                    drained.add(ann);
                 }
-                bindRecoveryOwner(parsed.targetFrame(), ann);
-                drained.add(ann);
                 drained.addAll(drainTrailingComments());
                 if (consumeCurrentFramePendingSync() || nestingBudgetExceeded) {
                     synchronize();
                 }
-                return new StatementProgress.Produced(List.copyOf(drained));
+                return drained.isEmpty()
+                        ? StatementProgress.ConsumedPrefix.INSTANCE
+                        : new StatementProgress.Produced(List.copyOf(drained));
             }
             pendingAnnotations.add(new PendingAnnotation(
                     ann, parsed.targetFrame(), false, false, false));
@@ -5759,9 +5763,7 @@ public final class GdScriptParser {
                             }
                             if (isCloserToken(previous.type())
                                     && (!inLambda || !hasMatchingAncestorCloser(previous.type()))) {
-                                emitUnexpectedCloser(previous, isolatedFallbackFrame != null
-                                        ? isolatedFallbackFrame
-                                        : suiteBodyFallbackFrame);
+                                emitUnexpectedCloser(previous, suiteBodyFallbackFrame);
                             } else {
                                 emitInCurrentFrameOrLegacy(
                                         "Expected statement, found \"%s\" instead."
@@ -6502,7 +6504,7 @@ public final class GdScriptParser {
                 if (previous.type() == GdTokenType.NEWLINE && check(GdTokenType.INDENT)) {
                     // An inline lambda guard already consumed the line break before an indented
                     // suite: parse it directly so the stray INDENT does not desync sibling branches.
-                    var bodySuite = parseSuiteWithLayout("match pattern block", false, true);
+                    var bodySuite = parseSuiteWithLayout("match pattern block", false, true, false);
                     body = bodySuite.block();
                     bodyLayoutFrame = bodySuite.layoutFrame();
                 } else {
@@ -6938,6 +6940,7 @@ public final class GdScriptParser {
     private record ParsedAnnotation(
             @NotNull AnnotationStatement statement,
             @NotNull RecoveryTransactionTracker.ProvisionalFrame targetFrame,
+            boolean syntaxDamaged,
             boolean hadNewlineAfter
     ) {
     }
@@ -6951,6 +6954,10 @@ public final class GdScriptParser {
     }
 
     private @NotNull ParsedAnnotation parseScopedAnnotation() {
+        if (isolatedFallbackFrame != null) {
+            // Unattached annotations are direct children of the variable, not of the suite.
+            return parseScopedAnnotation(isolatedFallbackFrame, "variable.property");
+        }
         return parseScopedAnnotation(null, null);
     }
 
@@ -6970,6 +6977,7 @@ public final class GdScriptParser {
         var arguments = new ArrayList<Expression>();
         var end = atToken.endByte();
         RecoveryTransactionTracker.ProvisionalFrame argumentsFrame = null;
+        var syntaxDamaged = false;
         if (check(GdTokenType.PARENTHESIS_OPEN)) {
             pushMultiline();
             advance();
@@ -7000,6 +7008,7 @@ public final class GdScriptParser {
                 }
                 var argumentStart = current.startByte();
                 var argumentOutcome = parseExpression(false);
+                syntaxDamaged |= !(argumentOutcome instanceof ParseOutcome.Ok<Expression>);
                 arguments.add(absorbSlot(argumentOutcome, argumentStart, "annotation.argument",
                         "Expected expression as the annotation argument."));
             } while (canContinueBracketedList(annotationFrame)
@@ -7008,6 +7017,7 @@ public final class GdScriptParser {
 
             var closed = consumeCloser(annotationFrame);
             argumentsFrame = popRecoveryOwner();
+            syntaxDamaged |= !closed || recoveryTracker.hasErrors(argumentsFrame);
             end = extentEnd();
             if (!arguments.isEmpty()) {
                 end = Math.max(end, arguments.getLast().range().endByte());
@@ -7018,12 +7028,14 @@ public final class GdScriptParser {
             }
         }
         var targetFrame = popRecoveryOwner();
+        // Include damage around a recovered literal, but not lookahead on the following line.
+        syntaxDamaged |= recoveryTracker.hasErrors(targetFrame) || hasCurrentLogicalLineLexicalErrors();
         var hadNewlineAfter = match(GdTokenType.NEWLINE); // Newline after annotation is optional.
         var annotation = new AnnotationStatement(name, List.copyOf(arguments), range(atToken.startByte(), end));
         if (argumentsFrame != null) {
             bindRecoveryOwner(argumentsFrame, annotation);
         }
-        return new ParsedAnnotation(annotation, targetFrame, hadNewlineAfter);
+        return new ParsedAnnotation(annotation, targetFrame, syntaxDamaged, hadNewlineAfter);
     }
 
     /// Returns the Godot target-kind bitmask for well-known built-in annotations, or `-1` for
@@ -7189,7 +7201,7 @@ public final class GdScriptParser {
     private boolean validateStandaloneDirective(@NotNull ParsedAnnotation parsed) {
         var ann = parsed.statement();
         var args = ann.arguments();
-        var valid = true;
+        var valid = isolatedFallbackFrame == null || !parsed.syntaxDamaged();
         if (!parsed.hadNewlineAfter() && !isAtEnd() && !check(GdTokenType.DEDENT) && !isVirtualLambdaBoundary()) {
             recoveryTracker.emitError(
                     "Expected newline after a standalone annotation.",
@@ -7252,6 +7264,9 @@ public final class GdScriptParser {
                 }
                 var isStart = "warning_ignore_start".equals(ann.name());
                 var line = ann.range().startPoint().row() + 1;
+                // A property recovery annotation must not partially activate or restore warnings.
+                // Stage only this directive's keys, not a copy of all active regions.
+                var changes = new HashSet<String>();
                 for (var i = 0; i < args.size(); i++) {
                     var arg = args.get(i);
                     var warningName = unquotedStringLiteral(arg);
@@ -7270,30 +7285,36 @@ public final class GdScriptParser {
                     var key = warningName.toUpperCase(Locale.ROOT);
                     if (isStart) {
                         var existingLine = activeWarningIgnoreStarts.get(key);
-                        if (existingLine != null) {
+                        if (existingLine != null || !changes.add(key)) {
                             recoveryTracker.emitError(
                                     "Warning \"%s\" is already being ignored by \"@warning_ignore_start\" at line %d."
-                                            .formatted(key, existingLine),
+                                            .formatted(key, existingLine != null ? existingLine : line),
                                     ann.range(),
                                     DiagnosticCodes.SYNTAX_UNEXPECTED_TOKEN,
                                     RecoveryTransactionTracker.AttributionPolicy.TARGET_FRAME,
                                     parsed.targetFrame()
                             );
                             valid = false;
-                        } else {
-                            activeWarningIgnoreStarts.put(key, line);
                         }
-                    } else {
-                        if (activeWarningIgnoreStarts.remove(key) == null) {
-                            recoveryTracker.emitError(
-                                    "Warning \"%s\" is not being ignored by \"@warning_ignore_start\"."
-                                            .formatted(key),
-                                    ann.range(),
-                                    DiagnosticCodes.SYNTAX_UNEXPECTED_TOKEN,
-                                    RecoveryTransactionTracker.AttributionPolicy.TARGET_FRAME,
-                                    parsed.targetFrame()
-                            );
-                            valid = false;
+                    } else if (!activeWarningIgnoreStarts.containsKey(key) || !changes.add(key)) {
+                        recoveryTracker.emitError(
+                                "Warning \"%s\" is not being ignored by \"@warning_ignore_start\"."
+                                        .formatted(key),
+                                ann.range(),
+                                DiagnosticCodes.SYNTAX_UNEXPECTED_TOKEN,
+                                RecoveryTransactionTracker.AttributionPolicy.TARGET_FRAME,
+                                parsed.targetFrame()
+                        );
+                        valid = false;
+                    }
+                }
+                // Outside properties even damaged directives remain ordinary statements.
+                if (valid || isolatedFallbackFrame == null) {
+                    for (var key : changes) {
+                        if (isStart) {
+                            activeWarningIgnoreStarts.put(key, line);
+                        } else {
+                            activeWarningIgnoreStarts.remove(key);
                         }
                     }
                 }
@@ -7735,7 +7756,7 @@ public final class GdScriptParser {
                     var propertyFrame = popRecoveryOwner();
                     var variable = new VariableDeclaration(DeclarationKind.VAR, name, null, null, isStatic,
                             "variable_statement", range(start, propResult.endByte()),
-                            propResult.recoveryAnnotations());
+                            propResult.recoveryAnnotations(), propResult.accessors());
                     if (nameFrame != null) {
                         bindRecoveryOwner(nameFrame, variable);
                     }
@@ -7765,7 +7786,7 @@ public final class GdScriptParser {
                     var propertyFrame = popRecoveryOwner();
                     var variable = new VariableDeclaration(DeclarationKind.VAR, name, null, null, isStatic,
                             "variable_statement", range(start, propResult.endByte()),
-                            propResult.recoveryAnnotations());
+                            propResult.recoveryAnnotations(), propResult.accessors());
                     if (nameFrame != null) {
                         bindRecoveryOwner(nameFrame, variable);
                     }
@@ -7797,14 +7818,13 @@ public final class GdScriptParser {
                     ? parseProperty(true)
                     : parseProperty(false);
             var propertyFrame = popRecoveryOwner();
-            var propEnd = Math.max(propResult.endByte(),
-                    value != null ? value.range().endByte() : (type != null ? type.range().endByte() : start));
-            for (var recAnn : propResult.recoveryAnnotations()) {
-                propEnd = Math.max(propEnd, recAnn.range().endByte());
+            var propEnd = Math.max(propResult.endByte(), type == null ? start : type.range().endByte());
+            if (value != null) {
+                propEnd = Math.max(propEnd, value.range().endByte());
             }
             var withProperty = new VariableDeclaration(DeclarationKind.VAR, name, type, value, isStatic,
                     "variable_statement", range(start, propEnd),
-                    propResult.recoveryAnnotations());
+                    propResult.recoveryAnnotations(), propResult.accessors());
             if (nameFrame != null) {
                 bindRecoveryOwner(nameFrame, withProperty);
             }
@@ -7838,9 +7858,27 @@ public final class GdScriptParser {
         return variable;
     }
 
+    private static final class PropertyAnnotations {
+        private final List<AnnotationStatement> entries = new ArrayList<>();
+        private final Set<AnnotationStatement> collected = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        void add(AnnotationStatement annotation) {
+            if (collected.add(annotation)) {
+                entries.add(annotation);
+            }
+        }
+
+        void removeFrom(List<Statement> statements) {
+            if (!collected.isEmpty()) {
+                statements.removeIf(collected::contains);
+            }
+        }
+    }
+
     private record PropertyParseResult(int endByte,
                                        @Nullable RecoveryTransactionTracker.ProvisionalFrame trailingFrame,
-                                       @NotNull List<AnnotationStatement> recoveryAnnotations) {
+                                       @NotNull List<AnnotationStatement> recoveryAnnotations,
+                                       @NotNull List<PropertyAccessor> accessors) {
     }
 
     /// Port of `GDScriptParser::parse_property` (+ setter/getter helpers) extended to drain
@@ -7852,11 +7890,12 @@ public final class GdScriptParser {
         if (needIndent
                 && !consume(GdTokenType.INDENT, "Expected indented block for property after \":\".",
                         DiagnosticCodes.SYNTAX_UNEXPECTED_TOKEN)) {
-            return new PropertyParseResult(previous.endByte(), null, List.of());
+            return new PropertyParseResult(previous.endByte(), null, List.of(), List.of());
         }
 
         var previousRecoveryAnnotations = activePropertyRecoveryAnnotations;
-        var collectedRecoveryAnnotations = new ArrayList<AnnotationStatement>();
+        var collectedRecoveryAnnotations = new PropertyAnnotations();
+        var accessors = new ArrayList<PropertyAccessor>(2);
         activePropertyRecoveryAnnotations = collectedRecoveryAnnotations;
         try {
             var firstIdent = check(GdTokenType.IDENTIFIER);
@@ -7968,7 +8007,8 @@ public final class GdScriptParser {
                     continue;
                 }
 
-                var functionName = previous.source();
+                var keyword = previous;
+                var functionName = keyword.source();
                 var itemIsReferenceForm = check(GdTokenType.EQUAL);
                 var setter = functionName.equals("set");
                 if (setter || functionName.equals("get")) {
@@ -7997,10 +8037,14 @@ public final class GdScriptParser {
                             break;
                         }
                     } else {
+                        // A broken header reserves its direction but neither fixes the style nor publishes a node.
                         setterUsed |= setter;
                         getterUsed |= !setter;
-                        var outcome = parsePropertyAccessor(setter, itemIsReferenceForm);
+                        var outcome = parsePropertyAccessor(keyword, itemIsReferenceForm, needIndent);
                         end = Math.max(end, outcome.endByte());
+                        if (outcome.accessor() != null) {
+                            accessors.add(outcome.accessor());
+                        }
                         if (lockedReferenceForm == null && outcome.completeHeader()) {
                             lockedReferenceForm = itemIsReferenceForm;
                         }
@@ -8042,8 +8086,10 @@ public final class GdScriptParser {
             while (commentCursor < comments.size() && comments.get(commentCursor).startByte() < end) {
                 commentCursor++;
             }
-            collectedRecoveryAnnotations.sort(Comparator.comparingInt(ann -> ann.range().startByte()));
-            return new PropertyParseResult(end, trailingFrame, List.copyOf(collectedRecoveryAnnotations));
+            var annotations = collectedRecoveryAnnotations.entries;
+            annotations.sort(Comparator.comparingInt(ann -> ann.range().startByte()));
+            return new PropertyParseResult(end, trailingFrame, List.copyOf(annotations),
+                    List.copyOf(accessors));
         } finally {
             activePropertyRecoveryAnnotations = previousRecoveryAnnotations;
         }
@@ -8090,7 +8136,7 @@ public final class GdScriptParser {
             if (current.type() == GdTokenType.DEDENT && localIndents > 0) {
                 localIndents--;
                 advance();
-                consumedAny = true;
+                // consumedAny = true;
                 end = Math.max(end, previous.endByte());
                 if (localIndents == 0) {
                     break;
@@ -8130,7 +8176,8 @@ public final class GdScriptParser {
         }
         if ((allowNestedSuite || rejectedBlock) && check(GdTokenType.NEWLINE)) {
             if (peekAfterCurrent() == GdTokenType.INDENT) {
-                return new DrainedPropertyAccessor(Math.max(end, parseIsolatedSuite("invalid property accessor")), true);
+                var rejected = parseIsolatedSuite("invalid property accessor");
+                return new DrainedPropertyAccessor(Math.max(end, rejected.endByte()), true);
             }
             if (allowNestedSuite) {
                 advance();
@@ -8145,28 +8192,36 @@ public final class GdScriptParser {
         var frame = pushStructuralFrame(StructuralFrame.nonBracketed(
                 StructuralRole.PROPERTY_ACCESSORS, current.startByte(), 0, false, false, "property accessor list"));
         try {
-            return parseIsolatedSuite("invalid property accessor");
+            return parseIsolatedSuite("invalid property accessor").endByte();
         } finally {
             popStructuralFrame(frame);
         }
     }
 
-    private record PropertyAccessorOutcome(int endByte, boolean completeHeader) {
+    private record PropertyAccessorOutcome(int endByte, boolean completeHeader, @Nullable PropertyAccessor accessor) {
     }
 
     /// Port of `GDScriptParser::parse_property_setter` / `parse_property_getter`. Returns the end
     /// byte of the accessor (for the inline form: its suite's content end) and whether the header
     /// syntax was complete enough to lock the property's reference-vs-block style.
-    private @NotNull PropertyAccessorOutcome parsePropertyAccessor(boolean setter, boolean referenceForm) {
+    private @NotNull PropertyAccessorOutcome parsePropertyAccessor(GdToken keyword, boolean referenceForm,
+                                                                   boolean indented) {
+        var setter = keyword.source().equals("set");
+        var kind = setter ? PropertyAccessor.Kind.SET : PropertyAccessor.Kind.GET;
         if (referenceForm) {
-            var hasEqual = consume(GdTokenType.EQUAL,
-                    setter ? "Expected \"=\" after \"set\"" : "Expected \"=\" after \"get\"",
-                    DiagnosticCodes.PROPERTY_INVALID_ACCESSOR);
+            advance();
             var hasIdent = consume(GdTokenType.IDENTIFIER,
                     setter ? "Expected setter function name after \"=\"." : "Expected getter function name after \"=\".",
                     DiagnosticCodes.PROPERTY_INVALID_ACCESSOR);
-            return new PropertyAccessorOutcome(previous.endByte(), hasEqual && hasIdent);
+            if (!hasIdent) {
+                return new PropertyAccessorOutcome(previous.endByte(), false, null);
+            }
+            var target = new IdentifierExpression(previous.source(), tokenRange(previous));
+            var accessor = new PropertyReferenceAccessor(kind, target, range(keyword.startByte(), previous.endByte()));
+            return new PropertyAccessorOutcome(previous.endByte(), true, accessor);
         }
+        Parameter parameter = null;
+        boolean completeHeader;
         if (setter) {
             StructuralFrame setterParamFrame = null;
             var hasOpen = match(GdTokenType.PARENTHESIS_OPEN);
@@ -8189,14 +8244,14 @@ public final class GdScriptParser {
             }
             var hasParamName = consume(GdTokenType.IDENTIFIER, "Expected parameter name after \"(\".",
                     DiagnosticCodes.DECLARATION_MISSING_NAME);
+            if (hasParamName) {
+                parameter = new Parameter(previous.source(), null, null, false, tokenRange(previous));
+            }
             var hasClose = setterParamFrame != null && consumeCloser(setterParamFrame);
             var hasColon = consume(GdTokenType.COLON, "Expected \":\" after \")\".",
                     DiagnosticCodes.PROPERTY_INVALID_ACCESSOR);
-            var suiteEnd = parseIsolatedSuite("setter declaration");
-            return new PropertyAccessorOutcome(suiteEnd, hasOpen && hasParamName && hasClose && hasColon);
-        }
-        boolean completeHeader;
-        if (match(GdTokenType.PARENTHESIS_OPEN)) {
+            completeHeader = hasOpen && hasParamName && hasClose && hasColon;
+        } else if (match(GdTokenType.PARENTHESIS_OPEN)) {
             var getterParamFrame = pushBracketedFrame(
                     StructuralRole.PARAMETER_LIST,
                     GdTokenType.PARENTHESIS_OPEN,
@@ -8217,15 +8272,28 @@ public final class GdScriptParser {
             completeHeader = consume(GdTokenType.COLON, "Expected \":\" or \"(\" after \"get\".",
                     DiagnosticCodes.PROPERTY_INVALID_ACCESSOR);
         }
-        return new PropertyAccessorOutcome(parseIsolatedSuite("getter declaration"), completeHeader);
+        var retain = indented && completeHeader;
+        var suite = parseIsolatedSuite(setter ? "setter declaration" : "getter declaration");
+        if (!retain) {
+            return new PropertyAccessorOutcome(suite.endByte(), completeHeader, null);
+        }
+        var accessor = new PropertyBlockAccessor(kind, parameter, suite.body(), range(keyword.startByte(), suite.endByte()));
+        if (suite.layoutFrame() != null) {
+            bindRecoveryOwner(suite.layoutFrame(), accessor);
+        }
+        return new PropertyAccessorOutcome(suite.endByte(), true, accessor);
     }
 
-    /// Parses an accessor suite with the outer pending annotations saved aside and inner recovery
-    /// frames anchored onto the enclosing property frame: the suite's statements are discarded,
-    /// while unattached or invalid-level annotations are collected into
-    /// `activePropertyRecoveryAnnotations` so the owning `VariableDeclaration` retains them without
-    /// leaking them onto the next outer member.
-    private int parseIsolatedSuite(String context) {
+    private record AccessorSuite(Block body, @Nullable RecoveryTransactionTracker.ProvisionalFrame layoutFrame,
+                                 int endByte) {
+    }
+
+    /// Isolate pending annotations and lambda boundaries even when the suite survives.
+    /// Only the enclosing property owns unattached annotations and can account for their extent.
+    private AccessorSuite parseIsolatedSuite(String context) {
+        var annotations = Objects.requireNonNull(activePropertyRecoveryAnnotations).entries;
+        var startIndex = annotations.size();
+        var headerEnd = previous.endByte();
         var saved = swapPendingAnnotations(new PendingAnnotationBuffer());
         var previousIsolatedFallback = isolatedFallbackFrame;
         var previousLambdaEnded = lambdaEnded;
@@ -8233,22 +8301,19 @@ public final class GdScriptParser {
         if (isolatedFallbackFrame == null) {
             isolatedFallbackFrame = recoveryTracker.activeFrame();
         }
-        var startIndex = activePropertyRecoveryAnnotations == null ? 0 : activePropertyRecoveryAnnotations.size();
-        Block suite;
+        SuiteResult suite;
         try {
-            suite = parseSuite(context);
+            suite = parseSuiteWithLayout(context, false, false, true);
         } finally {
             swapPendingAnnotations(saved);
             isolatedFallbackFrame = previousIsolatedFallback;
             lambdaEnded = previousLambdaEnded;
         }
-        var end = suite.range().endByte();
-        if (activePropertyRecoveryAnnotations != null) {
-            for (var i = startIndex; i < activePropertyRecoveryAnnotations.size(); i++) {
-                end = Math.max(end, activePropertyRecoveryAnnotations.get(i).range().endByte());
-            }
+        var end = Math.max(headerEnd, suite.block().range().endByte());
+        for (var i = startIndex; i < annotations.size(); i++) {
+            end = Math.max(end, annotations.get(i).range().endByte());
         }
-        return end;
+        return new AccessorSuite(suite.block(), suite.layoutFrame(), end);
     }
 
     private record NamedType(@NotNull String name, @Nullable TypeRef type,
@@ -8758,7 +8823,7 @@ public final class GdScriptParser {
         }
         var signature = parseFunctionSignature(false, paramListFrame);
         if ("_static_init".equals(name)) {
-            var errorRange = nameToken != null ? tokenRange(nameToken) : tokenRange(previous);
+            var errorRange = tokenRange(nameToken);
             if (!isStatic) {
                 recoveryTracker.emitError(
                         "Static constructor must be declared static.",

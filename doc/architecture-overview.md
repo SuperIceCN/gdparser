@@ -58,7 +58,10 @@ Main groups:
 
 - Statements: `FunctionDeclaration`, `IfStatement`, `MatchStatement`, etc.
 - Expressions: `CallExpression`, `BinaryExpression`, `DictionaryExpression`, etc.
+- Member properties: for declarations produced by the parser, `VariableDeclaration.accessors()` holds zero to two `PropertyAccessor` nodes in source order. The record constructor freezes the supplied list without enforcing that grammar. A `PropertyReferenceAccessor` owns an identifier; a `PropertyBlockAccessor` owns a setter parameter (absent for a getter) and a `Block`. Both expose `kind()` (`GET` or `SET`).
 - Diagnostic/result: `AstDiagnostic`, `RecoveryLink`, `AstMappingResult`
+
+Use the class or script's direct statements to enumerate members. Walking the whole tree also visits locals inside accessor bodies. Recovery annotations belong to the variable and can overlap an accessor's span without appearing twice in the tree.
 
 `frontend.cst.CstIssueKind` remains an exported enum used by AST records. Its package name does not imply a CST parser or native runtime.
 
@@ -95,6 +98,7 @@ Current S-expression conventions:
 - Record: `(<tag> (<field> <value>) ...)`
 - List: `(list ...)`
 - Null: `nil`
+- Variable lists `accessors` and `recoveryAnnotations` are omitted when empty and default to empty when absent. Old documents remain readable, but cannot recover accessors they never stored. Older readers reject the new `accessors` field.
 - Escapes: `\\n`, `\\r`, `\\t`, `\\"`, `\\\\`
 
 ## 4. Migrating to 0.8.0
@@ -111,6 +115,10 @@ The Tree-sitter dependency, native loader, raw CST API, lowering mapper, and old
 If a downstream protocol still exposes only the previous five completion kinds, keep the five matching names and map `PARAMETER_NAME`, `SUITE_START`, and `EXPECTED_KEYWORD` to `UNKNOWN` without candidates in the downstream adapter. Matching names are not a claim of identical behavior on malformed source.
 
 Remove the old loader/ABI checks and the `gdparser.gdscript.resourceDir`, `gdparser.gdscript.nativeLibPath`, and `gdparser.gdscript.nativeLibDir` settings. Remove `java.library.path` and `--enable-native-access` options only if they were added for this backend. There is no replacement loader configuration or standalone parser CLI. The removed backend's [implementation plan](tree-sitter-ng-gdscript-implementation-plan.md) is historical.
+
+### Property accessor compatibility
+
+The seven- and eight-argument `VariableDeclaration` constructors still work and supply an empty accessor list. Update record patterns and reflection for the ninth component, and exhaustive `Node` switches for `PropertyAccessor`. Record equality and text now include the accessor list. The new `ASTNodeHandler` methods delegate to `handleNode` by default.
 
 ## 5. Error Model and Recovery Philosophy
 

@@ -66,6 +66,40 @@ class ASTWalkerTest {
     }
 
     @Test
+    void pruningAGetterKeepsTheSetterAndItsParameterVisible() {
+        var get = new PropertyBlockAccessor(PropertyAccessor.Kind.GET, null,
+                new Block(List.of(new PassStatement(RANGE)), RANGE), RANGE);
+        var set = new PropertyBlockAccessor(PropertyAccessor.Kind.SET, new Parameter("v", null, null, false, RANGE),
+                new Block(List.of(), RANGE), RANGE);
+        var property = new VariableDeclaration(DeclarationKind.VAR, "p", null, null, false,
+                "variable_statement", RANGE, List.of(), List.of(get, set));
+        var ref = new PropertyReferenceAccessor(PropertyAccessor.Kind.GET, new IdentifierExpression("read", RANGE), RANGE);
+        var visited = new ArrayList<Node>();
+        var walker = new ASTWalker(new ASTNodeHandler() {
+            @Override
+            public FrontendASTTraversalDirective handleNode(Node node) {
+                visited.add(node);
+                return FrontendASTTraversalDirective.CONTINUE;
+            }
+
+            @Override
+            public FrontendASTTraversalDirective handlePropertyBlockAccessor(PropertyBlockAccessor node) {
+                ASTNodeHandler.super.handlePropertyBlockAccessor(node);
+                return node == get ? FrontendASTTraversalDirective.SKIP_CHILDREN : FrontendASTTraversalDirective.CONTINUE;
+            }
+
+            @Override
+            public FrontendASTTraversalDirective handlePropertyReferenceAccessor(PropertyReferenceAccessor node) {
+                ASTNodeHandler.super.handlePropertyReferenceAccessor(node);
+                return FrontendASTTraversalDirective.SKIP_CHILDREN;
+            }
+        });
+        walker.walk(property);
+        walker.walk(ref);
+        assertEquals(List.of(property, get, set, set.parameter(), set.body(), ref), visited);
+    }
+
+    @Test
     void walkShouldSkipChildrenOfTheCurrentNodeOnly() {
         var visited = new ArrayList<String>();
         var walker = new ASTWalker(new ASTNodeHandler() {

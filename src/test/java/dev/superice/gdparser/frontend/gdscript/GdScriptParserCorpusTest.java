@@ -10,11 +10,15 @@ import dev.superice.gdparser.frontend.ast.Expression;
 import dev.superice.gdparser.frontend.ast.ExpressionStatement;
 import dev.superice.gdparser.frontend.ast.FunctionDeclaration;
 import dev.superice.gdparser.frontend.ast.IdentifierExpression;
+import dev.superice.gdparser.frontend.ast.IfStatement;
 import dev.superice.gdparser.frontend.ast.LambdaExpression;
 import dev.superice.gdparser.frontend.ast.LiteralExpression;
 import dev.superice.gdparser.frontend.ast.Node;
 import dev.superice.gdparser.frontend.ast.PassStatement;
 import dev.superice.gdparser.frontend.ast.Point;
+import dev.superice.gdparser.frontend.ast.PropertyAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyReferenceAccessor;
 import dev.superice.gdparser.frontend.ast.Range;
 import dev.superice.gdparser.frontend.ast.RegionDirectiveStatement;
 import dev.superice.gdparser.frontend.ast.SourceFile;
@@ -30,10 +34,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
@@ -245,9 +251,71 @@ class GdScriptParserCorpusTest {
     }
 
     @Test
-    void propertyConsumptionParsesWithoutErrors() {
+    void propertyReferencesPreserveOrderAndSingleSetter() throws IOException {
         assertParsesWithoutErrors("var x: int: get = a, set = b\n");
         assertParsesWithoutErrors("var x: int: set = b, get = a\n");
+        var source = Files.readString(FIXTURE_DIR.resolve("Sample2.gd"));
+        var tree = parseFixture(source);
+        assertEquals(tree, new GdScriptParserFacade().parseStrict(source));
+        var variable = tree.statements().stream().filter(VariableDeclaration.class::isInstance)
+                .map(VariableDeclaration.class::cast).filter(v -> v.name().equals("render_distance")).findFirst().orElseThrow();
+        assertEquals(1, variable.accessors().size());
+        var setter = assertInstanceOf(PropertyReferenceAccessor.class, variable.accessors().getFirst());
+        assertEquals(PropertyAccessor.Kind.SET, setter.kind());
+        assertEquals("_set_render_distance", setter.target().name());
+    }
+
+    @Test
+    void propertyFixtureKeepsEveryDeclaredDirectionAndImplementation() throws IOException {
+        var source = Files.readString(FIXTURE_DIR.resolve("Sample9_Properties.gd")).replace("\r\n", "\n");
+        var get = List.of(PropertyAccessor.Kind.GET);
+        var set = List.of(PropertyAccessor.Kind.SET);
+        var both = List.of(PropertyAccessor.Kind.GET, PropertyAccessor.Kind.SET);
+        var expected = Map.ofEntries(
+                Map.entry("clamped_value", set), Map.entry("computed_double", get), Map.entry("validated_name", both),
+                Map.entry("health", both), Map.entry("max_health", set), Map.entry("expensive_resource", get),
+                Map.entry("items", both), Map.entry("settings", both), Map.entry("transform_2d", both),
+                Map.entry("instance_count", get), Map.entry("exported_health", both.reversed()),
+                Map.entry("is_visible", set), Map.entry("is_alive", get), Map.entry("is_full_health", get),
+                Map.entry("health_percentage", get), Map.entry("level", set));
+        for (var text : List.of(source, source.replace("\n", "\r\n"))) {
+            var tree = parseFixture(text);
+            assertEquals(tree, new GdScriptParserFacade().parseStrict(text));
+            var names = new ArrayList<String>();
+            var bodies = 0;
+            for (var statement : tree.statements()) {
+                if (!(statement instanceof VariableDeclaration v)) {
+                    continue;
+                }
+                assertEquals(expected.getOrDefault(v.name(), List.of()),
+                        v.accessors().stream().map(PropertyAccessor::kind).toList(), v.name());
+                if (v.accessors().isEmpty()) {
+                    continue;
+                }
+                names.add(v.name());
+                if (v.name().equals("health")) {
+                    assertEquals(List.of("_get_health", "_set_health"), v.accessors().stream()
+                            .map(a -> assertInstanceOf(PropertyReferenceAccessor.class, a).target().name()).toList());
+                    continue;
+                }
+                for (var a : v.accessors()) {
+                    var body = assertInstanceOf(PropertyBlockAccessor.class, a).body();
+                    assertFalse(body.statements().isEmpty(), v.name());
+                    bodies++;
+                    if (v.name().equals("validated_name") && a.kind() == PropertyAccessor.Kind.SET) {
+                        assertNotNull(assertInstanceOf(IfStatement.class, body.statements().getFirst()).elseBody());
+                    }
+                    if (v.name().equals("level")) {
+                        var branch = assertInstanceOf(IfStatement.class, body.statements().getFirst());
+                        assertEquals("old_level", assertInstanceOf(VariableDeclaration.class, branch.body().statements().getFirst()).name());
+                    }
+                }
+                assertEquals(v.name().equals("instance_count"), v.isStatic());
+            }
+            assertEquals(16, names.size());
+            assertTrue(names.containsAll(expected.keySet()));
+            assertEquals(20, bodies);
+        }
     }
 
     @Test

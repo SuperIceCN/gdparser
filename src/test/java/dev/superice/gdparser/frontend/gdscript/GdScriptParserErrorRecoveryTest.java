@@ -44,6 +44,7 @@ import dev.superice.gdparser.frontend.ast.Parameter;
 import dev.superice.gdparser.frontend.ast.PassStatement;
 import dev.superice.gdparser.frontend.ast.PatternBindingExpression;
 import dev.superice.gdparser.frontend.ast.Point;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
 import dev.superice.gdparser.frontend.ast.PreloadExpression;
 import dev.superice.gdparser.frontend.ast.Range;
 import dev.superice.gdparser.frontend.ast.RecoveredInfixExpression;
@@ -3916,7 +3917,7 @@ class GdScriptParserErrorRecoveryTest {
         assertEquals(utf8Range(source, offset, offset), marker.range());
     }
 
-    private static void assertDamage(AstMappingResult result, String code, Node owner, String facet, Range range) {
+    static void assertDamage(AstMappingResult result, String code, Node owner, String facet, Range range) {
         var diagnostic = findErrorByCode(result, code);
         assertEquals(range, diagnostic.range(), () -> code + ": " + diagnostic.message());
         var link = requireNotNull(diagnostic.recovery());
@@ -5597,14 +5598,7 @@ class GdScriptParserErrorRecoveryTest {
     }
 
     @Test
-    void isolatedPropertySuiteAndDuplicateParameterDiagnosticsAttributeToOuterOwners() {
-        var isolatedProp = recoverableParse("var x:\n\tget:\n\t\tvar = 1\n\t\tvar y = [1 2]\n");
-        var propVar = assertInstanceOf(VariableDeclaration.class, isolatedProp.ast().statements().getFirst());
-        var missingNameDiag = findErrorByCode(isolatedProp, DiagnosticCodes.DECLARATION_MISSING_NAME);
-        var missingCommaDiag = findErrorByCode(isolatedProp, DiagnosticCodes.MISSING_SEPARATOR_COMMA);
-        assertEquals(new RecoveryLink(propVar, "variable.property"), missingNameDiag.recovery());
-        assertEquals(new RecoveryLink(propVar, "variable.property"), missingCommaDiag.recovery());
-
+    void discardedParametersFallBackToTheSignature() {
         var dupParamArray = recoverableParse("func f(a, a = [1 2]): pass\n");
         var fn = onlyFunction(dupParamArray);
         assertEquals(1, fn.parameters().size());
@@ -7185,8 +7179,8 @@ class GdScriptParserErrorRecoveryTest {
         assertEquals(List.of("export"), prop1.recoveryAnnotations().stream().map(AnnotationStatement::name).toList());
         var matchInvalidDiag = findErrorByCode(accessorMatchInvalidLevel, DiagnosticCodes.ANNOTATION_INVALID_LEVEL);
         assertNotNull(matchInvalidDiag.recovery());
-        assertSame(prop1, matchInvalidDiag.recovery().owner());
-        assertEquals("variable.property", matchInvalidDiag.recovery().facet());
+        assertSame(accessorMatch(prop1), matchInvalidDiag.recovery().owner());
+        assertEquals("match.section", matchInvalidDiag.recovery().facet());
 
         var accessorMatchDangling = recoverableParse("""
                 var prop:
@@ -7198,8 +7192,8 @@ class GdScriptParserErrorRecoveryTest {
         assertEquals(List.of("warning_ignore"), prop2.recoveryAnnotations().stream().map(AnnotationStatement::name).toList());
         var matchDanglingDiag = findErrorByCode(accessorMatchDangling, DiagnosticCodes.ANNOTATION_DANGLING);
         assertNotNull(matchDanglingDiag.recovery());
-        assertSame(prop2, matchDanglingDiag.recovery().owner());
-        assertEquals("variable.property", matchDanglingDiag.recovery().facet());
+        assertSame(accessorMatch(prop2), matchDanglingDiag.recovery().owner());
+        assertEquals("match.section", matchDanglingDiag.recovery().facet());
 
         var cleanAccessor = parse("""
                 var prop:
@@ -7392,6 +7386,11 @@ class GdScriptParserErrorRecoveryTest {
         assertNull(nextLex.recovery());
     }
 
+    private static MatchStatement accessorMatch(VariableDeclaration property) {
+        var accessor = assertInstanceOf(PropertyBlockAccessor.class, property.accessors().getFirst());
+        return assertInstanceOf(MatchStatement.class, accessor.body().statements().getFirst());
+    }
+
     @Test
     void accessorMatchRecoveryAnnotationsPreserveSourceOrderAndEnvelope() {
         var warningThenExport = recoverableParse("""
@@ -7405,14 +7404,11 @@ class GdScriptParserErrorRecoveryTest {
         assertEquals(List.of("warning_ignore", "export"),
                 prop1.recoveryAnnotations().stream().map(AnnotationStatement::name).toList());
         assertEnvelopeRecursive(prop1, "warning_ignore then export");
-        assertSame(prop1, requireNotNull(findErrorByCode(warningThenExport, DiagnosticCodes.ANNOTATION_DANGLING)
-                .recovery()).owner());
-        assertEquals("variable.property", requireNotNull(findErrorByCode(warningThenExport,
-                DiagnosticCodes.ANNOTATION_DANGLING).recovery()).facet());
-        assertSame(prop1, requireNotNull(findErrorByCode(warningThenExport, DiagnosticCodes.ANNOTATION_INVALID_LEVEL)
-                .recovery()).owner());
-        assertEquals("variable.property", requireNotNull(findErrorByCode(warningThenExport,
-                DiagnosticCodes.ANNOTATION_INVALID_LEVEL).recovery()).facet());
+        for (var code : List.of(DiagnosticCodes.ANNOTATION_DANGLING, DiagnosticCodes.ANNOTATION_INVALID_LEVEL)) {
+            var link = requireNotNull(findErrorByCode(warningThenExport, code).recovery());
+            assertSame(accessorMatch(prop1), link.owner());
+            assertEquals("match.section", link.facet());
+        }
 
         var exportThenWarning = recoverableParse("""
                 var prop:
@@ -7536,10 +7532,13 @@ class GdScriptParserErrorRecoveryTest {
                 .filter(diagnostic -> DiagnosticCodes.ANNOTATION_INVALID_LEVEL.equals(diagnostic.code()))
                 .toList();
         assertEquals(getterCount, invalidLevelErrors.size());
-        for (var error : invalidLevelErrors) {
-            assertNotNull(error.recovery());
-            assertSame(prop, error.recovery().owner());
-            assertEquals("variable.property", error.recovery().facet());
+        assertEquals(1, prop.accessors().size());
+        assertEquals(getterCount - 1, errorsOf(result).stream()
+                .filter(d -> DiagnosticCodes.PROPERTY_DUPLICATE_GETTER.equals(d.code())).count());
+        for (var i = 0; i < getterCount; i++) {
+            var link = requireNotNull(invalidLevelErrors.get(i).recovery());
+            assertSame(i == 0 ? accessorMatch(prop) : prop, link.owner());
+            assertEquals(i == 0 ? "match.section" : "variable.property", link.facet());
         }
     }
 

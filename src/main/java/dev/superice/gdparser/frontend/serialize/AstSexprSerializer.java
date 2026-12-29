@@ -1,7 +1,6 @@
 package dev.superice.gdparser.frontend.serialize;
 
 import dev.superice.gdparser.frontend.ast.SourceFile;
-import dev.superice.gdparser.frontend.ast.VariableDeclaration;
 import org.jetbrains.annotations.NotNull;
 
 import java.lang.reflect.RecordComponent;
@@ -108,7 +107,7 @@ public final class AstSexprSerializer {
 
         for (var component : meta.components()) {
             var componentValue = readComponentValue(component, value);
-            if (shouldOmitEmptyRecoveryAnnotations(meta.type(), component, componentValue)) {
+            if (shouldOmitEmptyList(component, componentValue)) {
                 continue;
             }
             builder.append(" (").append(component.getName()).append(' ');
@@ -129,7 +128,7 @@ public final class AstSexprSerializer {
                 continue;
             }
             var componentValue = readComponentValue(component, value);
-            if (shouldOmitEmptyRecoveryAnnotations(meta.type(), component, componentValue)) {
+            if (shouldOmitEmptyList(component, componentValue)) {
                 continue;
             }
 
@@ -167,15 +166,8 @@ public final class AstSexprSerializer {
         return prettyMode != PrettyMode.OMIT_RANGE || !"range".equals(component.getName());
     }
 
-    private static boolean shouldOmitEmptyRecoveryAnnotations(
-            Class<?> recordType,
-            RecordComponent component,
-            Object componentValue
-    ) {
-        return recordType == VariableDeclaration.class
-                && "recoveryAnnotations".equals(component.getName())
-                && componentValue instanceof List<?> list
-                && list.isEmpty();
+    private static boolean shouldOmitEmptyList(RecordComponent component, Object value) {
+        return value instanceof List<?> list && list.isEmpty() && AstSexprSchema.isOptionalVariableList(component);
     }
 
     private static boolean writeScalarValue(Object value, StringBuilder builder) {

@@ -30,6 +30,40 @@ class NodeChildrenTest {
     }
 
     @Test
+    void variableMergesOverlappingRecoveryAnnotationsByStart() {
+        var middle = new Range(4, 8, new Point(0, 4), new Point(0, 8));
+        var end = new Range(9, 12, new Point(0, 9), new Point(0, 12));
+        var getter = new PropertyBlockAccessor(PropertyAccessor.Kind.GET, null, new Block(List.of(), middle),
+                new Range(0, 8, new Point(0, 0), new Point(0, 8)));
+        var annotation = new AnnotationStatement("export", List.of(), middle);
+        var setter = new PropertyBlockAccessor(PropertyAccessor.Kind.SET,
+                new Parameter("v", null, null, false, end), new Block(List.of(), end), end);
+        var property = new VariableDeclaration(DeclarationKind.VAR, "x", null, null, false,
+                "variable_statement", new Range(0, 12, new Point(0, 0), new Point(0, 12)),
+                List.of(annotation), List.of(getter, setter));
+        assertEquals(List.of(getter, annotation, setter), property.getChildren());
+        assertEquals(List.of(getter.body()), getter.getChildren());
+        assertEquals(List.of(setter.parameter(), setter.body()), setter.getChildren());
+    }
+
+    @Test
+    void accessorParameterMustAgreeWithItsKind() {
+        var body = new Block(List.of(), RANGE);
+        var bare = new Parameter("v", null, null, false, RANGE);
+        assertThrows(IllegalArgumentException.class,
+                () -> new PropertyBlockAccessor(PropertyAccessor.Kind.GET, bare, body, RANGE));
+        assertThrows(IllegalArgumentException.class,
+                () -> new PropertyBlockAccessor(PropertyAccessor.Kind.SET, null, body, RANGE));
+        for (var parameter : List.of(
+                new Parameter("v", new TypeRef("int", RANGE), null, false, RANGE),
+                new Parameter("v", null, new IdentifierExpression("other", RANGE), false, RANGE),
+                new Parameter("v", null, null, true, RANGE))) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> new PropertyBlockAccessor(PropertyAccessor.Kind.SET, parameter, body, RANGE));
+        }
+    }
+
+    @Test
     void getChildrenShouldOmitNullOptionalsAndScalarMetadata() {
         var variable = new VariableDeclaration(
                 DeclarationKind.VAR,
@@ -128,6 +162,10 @@ class NodeChildrenTest {
     }
 
     private static Node instantiate(Class<? extends Node> nodeType) {
+        if (nodeType == PropertyBlockAccessor.class) {
+            return new PropertyBlockAccessor(PropertyAccessor.Kind.SET,
+                    new Parameter("v", null, null, false, RANGE), new Block(List.of(), RANGE), RANGE);
+        }
         if (!nodeType.isRecord()) {
             throw new IllegalArgumentException("Expected record node type but got " + nodeType.getName());
         }
@@ -185,6 +223,7 @@ class NodeChildrenTest {
             case "Statement" -> new PassStatement(RANGE);
             case "Expression" -> new IdentifierExpression("value", RANGE);
             case "AttributeStep" -> new AttributePropertyStep("prop", RANGE);
+            case "PropertyAccessor" -> instantiate(PropertyReferenceAccessor.class);
             default -> throw new IllegalArgumentException("Unsupported abstract node type: " + nodeType.getName());
         };
     }

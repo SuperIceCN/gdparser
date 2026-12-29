@@ -26,6 +26,7 @@ import dev.superice.gdparser.frontend.ast.MatchSection;
 import dev.superice.gdparser.frontend.ast.MatchStatement;
 import dev.superice.gdparser.frontend.ast.Node;
 import dev.superice.gdparser.frontend.ast.Parameter;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
 import dev.superice.gdparser.frontend.ast.RecoveredInfixExpression;
 import dev.superice.gdparser.frontend.ast.RecoveryLink;
 import dev.superice.gdparser.frontend.ast.RegionDirectiveStatement;
@@ -273,6 +274,7 @@ public final class DiagnosticCodes {
         facets.put("class.extends", Set.of(ClassDeclaration.class, ClassNameStatement.class, ExtendsStatement.class));
         facets.put("class.body", Set.of(ClassDeclaration.class));
         facets.put("suite.body", Set.of(
+                PropertyBlockAccessor.class,
                 IfStatement.class,
                 ElifClause.class,
                 WhileStatement.class,

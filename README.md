@@ -19,11 +19,11 @@ Source -> GdTokenizer -> GdScriptParser -> AST -> (optional) S-expr
 
 ## Minimal Usage
 
-The default Maven publication coordinates for 0.8.0 are `dev.superice:gdparser:0.8.0`. In a Gradle Kotlin DSL build:
+The default Maven publication coordinates for 0.8.1 are `dev.superice:gdparser:0.8.1`. In a Gradle Kotlin DSL build:
 
 ```kotlin
 dependencies {
-    implementation("dev.superice:gdparser:0.8.0")
+    implementation("dev.superice:gdparser:0.8.1")
 }
 ```
 

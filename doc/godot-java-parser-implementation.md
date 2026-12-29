@@ -31,10 +31,12 @@
 - `frontend.ast` 解析器无关：sealed `Node`/`Statement`/`Expression` + record 节点；`Range` 为 UTF-8 字节偏移 + 0-based `Point(row, column)`（列为字节列）；集合组件构造时 `List.copyOf` 冻结。
 - parser 直接调用 AST record 的构造器。`ErrorStatement` 和 `ErrorExpression` 的 `kind` 仍为 `frontend.cst.CstIssueKind`（`ERROR`/`MISSING`），这是无原生依赖的兼容枚举。parser 在受损表达式槽位构造 `ErrorExpression`，在缺名的点号链上构造 `MissingAttributeStep`（§9）；`ErrorStatement` 和 `Unknown*` 仍属于 AST 与序列化契约。
 - `LiteralExpression.kind` 的字符串集合是 AST 契约词汇表（§5.3）。
-- parser 消费属性 get/set 语法，但没有独立的 accessor AST 节点。受损 accessor 上未附着的注解可保留在 `VariableDeclaration.recoveryAnnotations()` 中。
+- 在解析器产物中，`VariableDeclaration.accessors()` 按源码顺序保存已接纳的 `PropertyAccessor`，每个方向（`GET`、`SET`）至多一项。访问器是变量的直接子节点，不是额外的类成员，也不占用初始化器。普通变量、局部变量、常量和未能保留任何访问器的声明都返回空列表，不能据此判断语法是否正确。
+- `VariableDeclaration.getChildren()` 先给出非空的类型和初始化器，再按起始字节归并访问器与 `recoveryAnnotations()`。恢复注解可位于访问器范围内，但只挂在变量上一次；访问器体内的局部声明则只在相应 `Block` 下可见。
 - 注释不进入 token 流，作为 trivia 收集，再按归属生成 `CommentStatement` 或 `RegionDirectiveStatement`（§5.4）。
 - `AstMappingResult` 持有 `SourceFile` 和诊断列表。`AstDiagnostic` 有 severity、message、nodeType、range，以及可空的 `code` 和 `recovery`；四参数兼容构造器不填后两项。
 - `frontend.serialize` 按 AST record 组件反射读写 S-expression。序列化对象是 AST，不是诊断列表或同代 `RecoveryLink`。
+- 访问器标签为 `property-reference-accessor` 和 `property-block-accessor`。变量的 `accessors`、`recoveryAnnotations` 为空时省略，缺字段读作空列表。完整格式保留位置；`OMIT_RANGE` 保留各列表内部顺序，但无法从归零的范围恢复两个列表间的交错位置。
 
 ## 4. 架构与移植约定
 
@@ -88,6 +90,8 @@ GDScript Source (String)
 - `super`：`super.foo()` → `AttributeExpression(IdentifierExpression("super"), [AttributeCallStep("foo", args)])`；`super()` → `CallExpression(IdentifierExpression("super"), args)`（不引入 `is_super` 类标记）。
 - 推断类型标记 `:=`：`var`/`const`/参数的 `COLON`+`EQUAL` 识别为推断标记，`type` 组件为非空 `TypeRef`——`sourceText` 为从 `:` 起至 `=` 止的源切片（仅去首尾空白；紧邻写法为 `":="`，`: =` 形态保留内部空白为 `": ="`），range 覆盖整个标记含内部空白。**不是** `null`。
 - `VariableDeclaration.sourceNodeType` 保留现有 AST 和序列化取值：`var` → `"variable_statement"`、`const` → `"const_statement"`。
+- 脚本级或类内 `var`（含 `static var`）的属性后缀有两种形式，不能混写。`var x: int: get = a, set = b` 产生两个 `PropertyReferenceAccessor`；`target()` 是 `IdentifierExpression`，只覆盖方法名，访问器本身从关键字到名字末端，不含逗号。引用列表也可缩进书写。
+- 代码形式要求在属性缩进块内。`get:` 和 `get():` 都产生无参数的 `PropertyBlockAccessor`；`set(v):` 的 `parameter()` 只覆盖裸名称 `v`，不带类型、默认值或可变参数标志。`body()` 沿用普通单行或多行 `Block`，参数在体前。访问器范围覆盖头和体（含本项的恢复注解）。不合成方法名，不解析目标符号或校验返回类型。
 - `not in`：产出 `BinaryExpression("not in", left, right)`；Godot 的 `NOT` infix 规则在产出层折叠为该形态（与 `is not` 同理）。
 - `assert`：语句位置的 `assert(cond, msg)` 产出 `AssertStatement(condition, message)`，不是 `ExpressionStatement`。
 - Lua 风格字典 key：`{ name = 1 }` 的 key 产出**合成** `LiteralExpression("string_name", "&\"name\"")`，范围对应源中的标识符；Python 风格 `key: value` 直接保留 key 表达式。
@@ -207,7 +211,7 @@ parser 的优先级顺序以 vendored Godot 的 `PREC_*` 为准，结合 §5.5 �
 - panic-mode + `synchronize()`：同步集与 Godot 逐 token 一致（`if` 刻意排除），停在同步 token 之前不消费；接入点三处：program 前缀、类体循环、语句末尾（match 循环头另有跳闸检查）。
 - suite 空语句熔断：仅统计当前 suite 内 `parseStatement` 返回 null 的核心语句次数，`errorCount++ > 100`（第 102 次）报 `Too many statement errors.` 并结束当前 suite，不终止整个 parse。
 - 进度保证：所有恢复/同步循环必须消费 token 或触达 EOF/DEDENT 守卫，无原地重试路径；错误语料测试带超时保护。
-- 嵌套深度预算（JVM 安全裁剪，Godot 无对应限制——C++ 栈容忍更深，此为刻意偏差）：`MAX_NESTING_DEPTH = 256`，共享计数器接入全部输入驱动递归入口（`parsePrecedence`、`parseSuite`、`parseMatchPattern`、`parseNestedClass`、`parseTypeInternal`）；耗尽报 `Maximum nesting depth exceeded.`，按构造返回 null/空 Block/占位 ClassDeclaration，剩余 token 由外层迭代式恢复线性消费。粘滞标志 `nestingBudgetExceeded` 在跳闸时置位、`synchronize()` 抵达语句边界时清除；置位期间 lambda 不开 body 套件、`parseStatement` 直接 bail 到 synchronize，防止预算边界处状态重入。
+- 嵌套深度预算（JVM 安全裁剪，Godot 无对应限制——C++ 栈容忍更深，此为刻意偏差）：`MAX_NESTING_DEPTH = 256`，共享计数器接入全部输入驱动递归入口（`parsePrecedence`、`parseSuiteWithLayout`、`parseMatchPattern`、`parseNestedClass`、`parseTypeInternal`）；耗尽报 `Maximum nesting depth exceeded.`，按构造返回 null/空 Block/占位 ClassDeclaration，剩余 token 由外层迭代式恢复线性消费。粘滞标志 `nestingBudgetExceeded` 在跳闸时置位、`synchronize()` 抵达语句边界时清除；置位期间 lambda 不开 body 套件、`parseStatement` 直接 bail 到 synchronize，防止预算边界处状态重入。
 - 中毒区域布局感知消耗：跳闸时记录跳闸行缩进 `poisonedLineIndent`（lexer 布局宽度口径，tab=4/space=1）；`synchronize()` 在跳闸期间配对消费垃圾 INDENT/DEDENT（`garbageIndents` 计数）、吃掉 NEWLINE，行首 token 缩进 ≤ 跳闸行时停在边界前，超出配对余额的 DEDENT 停住留给已解析套件帧。
 - tokenizer 错误必入诊断：`pushMultiline` 待丢弃 token 走 `scanSkippingErrors` 上报——vendor 裸 `scan()` 会静默丢弃 ERROR token，与「tokenizer 错误必入诊断」政策冲突，此为有意偏差。
 - 非法源验收契约（§5.7）：不因语法错误抛异常、可终止；至少一条 ERROR 诊断且 range 不越界（UTF-8 字节口径）；synchronize 后能继续解析健康兄弟声明。
@@ -216,6 +220,9 @@ parser 的优先级顺序以 vendored Godot 的 `PREC_*` 为准，结合 §5.5 �
 - `DiagnosticCodes` 集中登记稳定的诊断代码和允许的 `(code, ownerType, facet)` 组合，例如 `parse.missing_closer.array`、`parse.missing_expression.binary_right`、`parse.attribute.missing_name`。`GdScriptParserRangeInvariantTest` 校验 ERROR 诊断的代码已登记、范围有效，以及恢复链接指向本次结果中实际存在且支持该槽位的节点。
 - owner frame 与可达性清扫：在槽位解析前 push owner frame，完成槽位后 pop 暂存（先 pop 后进 suite，防止 body 诊断误绑头部 facet），节点建成时绑定 `RecoveryLink(owner, facet)`。参数默认值帧延迟到签名接纳参数时绑定，rest 参数重建时迁移，被丢弃的重复参数不作为 owner。`parse()` 返回前按对象身份遍历最终 AST；无存活 owner 时，只沿显式授权链查找支持该 code 的存活 owner/facet，例如将丢弃的 lambda 默认值中的未闭分组归给函数签名。没有合法目标时保留诊断但清空链接。
 - 位置决定孤立闭合符的归属：同行语句尾诊断落在原语句的 `statement.trailing`，独立行落在存活的套件或类体，真正无宿主的顶层垃圾保持独立。套件熔断诊断归属存活宿主的 `suite.body`，两者都不使用 `SourceFile` 作为兜底。
+- 属性恢复：开始解析某方向的头即占用该方向，首个完整头才锁定引用或代码形式。残头、重复、未知、混写或未缩进的代码项不发布，也不替换已接纳的项。完整头即使缺体也保留空块和错误；引用后跟非法尾巴时只保留已读到的方法名。`parseStrict` 仍拒绝含 ERROR 的输入。
+- 属性列表和访问器自身头的错误归变量 `variable.property`。同行引用列表后的非法语句尾（如 `var p: get = foo()` 中的 `()`）仍归变量的 `statement.trailing`。保留体中的错误按实际存活槽位归属，如局部变量的 `variable.initializer`、`match.section` 或代码访问器自身的 `suite.body`；被排空的体不能作为宿主。
+- 属性体内普通注解的悬空、非法层级错误归 `variable.property`，实参中的错误可归存活注解的 `annotation.arguments`。例如悬空的 `@warning_ignore(1+)` 中，`+` 缺右操作数归注解，悬空本身归变量。即使访问器被拒，恢复注解的实参仍可能保留 lambda，诊断按最终可达性结算。合法独立指令留在体内，坏指令进入变量恢复列表，不会部分启用或恢复警告。尾注释仍归所属语句体。
 - match guard、enum 值和 elif 条件失败时，槽位带恢复标记，宿主继续存活。字典 pattern 保留可用的 key：例如 `{1+}` 的受损表达式仍可作为 `DictEntry` 的 key，`value` 为 `null`，因为没有写冒号。显式 `:` 后缺 value 是另一种情况，使用非空恢复节点表示失败。
 - 参数顺序诊断不丢参数（有意偏离 vendor 的丢弃行为，保留身份与位置供编辑器消费）：mandatory-after-optional / rest 带默认值 / rest 后参数报错后参数仍留在签名列表；rest 参数的 variadic 重建保留已解析默认值与参数 range。重复名参数仍丢弃。
 - C2 存活偏差：assert/const/match 值失败后语句带 marker 存活并消费成功路径尾部（vendor 丢弃该节点，此处为有意优于 vendor 的恢复）；登记同步集早停差异——存活路径把同步关键字当作槽位内容继续解析（`assert(1+, func(): pass)` 的 `func(): pass` 进消息槽），垃圾尾部比旧行为多一条 endStatement 类诊断。

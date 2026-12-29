@@ -45,6 +45,8 @@ import dev.superice.gdparser.frontend.ast.PassStatement;
 import dev.superice.gdparser.frontend.ast.PatternBindingExpression;
 import dev.superice.gdparser.frontend.ast.Point;
 import dev.superice.gdparser.frontend.ast.PreloadExpression;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyReferenceAccessor;
 import dev.superice.gdparser.frontend.ast.Range;
 import dev.superice.gdparser.frontend.ast.RecoveredInfixExpression;
 import dev.superice.gdparser.frontend.ast.RegionDirectiveStatement;
@@ -93,6 +95,8 @@ final class AstSexprSchema {
         register(ExtendsStatement.class);
         register(SignalStatement.class);
         register(VariableDeclaration.class);
+        register(PropertyBlockAccessor.class);
+        register(PropertyReferenceAccessor.class);
         register(FunctionDeclaration.class);
         register(ElifClause.class);
         register(IfStatement.class);
@@ -142,6 +146,12 @@ final class AstSexprSchema {
     }
 
     private AstSexprSchema() {
+    }
+
+    /// Older variable documents omit these lists. An empty value must keep the old wire shape.
+    static boolean isOptionalVariableList(RecordComponent component) {
+        return component.getDeclaringRecord() == VariableDeclaration.class
+                && (component.getName().equals("recoveryAnnotations") || component.getName().equals("accessors"));
     }
 
     static boolean hasType(Class<?> type) {

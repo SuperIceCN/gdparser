@@ -13,6 +13,9 @@ import dev.superice.gdparser.frontend.ast.LiteralExpression;
 import dev.superice.gdparser.frontend.ast.MatchStatement;
 import dev.superice.gdparser.frontend.ast.PassStatement;
 import dev.superice.gdparser.frontend.ast.Point;
+import dev.superice.gdparser.frontend.ast.PropertyAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyReferenceAccessor;
 import dev.superice.gdparser.frontend.ast.Range;
 import dev.superice.gdparser.frontend.ast.ReturnStatement;
 import dev.superice.gdparser.frontend.ast.SignalStatement;
@@ -159,6 +162,7 @@ class GdScriptParserRecoveryBoundaryTest {
                 assertEquals(2, result.ast().statements().size(), source);
                 var property = assertInstanceOf(VariableDeclaration.class, result.ast().statements().getFirst());
                 assertEquals(header.length(), property.range().endByte(), source);
+                assertReferencePair(property);
                 assertEquals("after", assertInstanceOf(
                         VariableDeclaration.class, result.ast().statements().getLast()).name());
                 assertEquals(List.of(DiagnosticCodes.PROPERTY_INVALID_ACCESSOR),
@@ -189,6 +193,7 @@ class GdScriptParserRecoveryBoundaryTest {
             GdScriptParserRangeInvariantTest.assertDiagnosticInvariants(source, result, () -> source);
             assertEquals(2, result.ast().statements().size());
             var property = assertInstanceOf(VariableDeclaration.class, result.ast().statements().getFirst());
+            assertReferencePair(property);
             var function = assertInstanceOf(FunctionDeclaration.class, result.ast().statements().getLast());
             assertEquals("after", function.name());
             assertEquals(1, function.body().statements().size());
@@ -272,6 +277,15 @@ class GdScriptParserRecoveryBoundaryTest {
         assertEquals(3, statements.size());
         var property = assertInstanceOf(VariableDeclaration.class, statements.get(1));
         assertEquals("p", property.name());
+        assertEquals(1, property.accessors().size());
+        var retained = property.accessors().getFirst();
+        assertEquals(accessors.startsWith("get") ? PropertyAccessor.Kind.GET : PropertyAccessor.Kind.SET, retained.kind());
+        if (accessors.startsWith("get =") || accessors.startsWith("set =")) {
+            assertInstanceOf(PropertyReferenceAccessor.class, retained);
+        } else {
+            assertInstanceOf(PropertyBlockAccessor.class, retained);
+        }
+        assertThrows(IllegalStateException.class, () -> facade.parseStrict(source));
         assertEquals("after", assertInstanceOf(VariableDeclaration.class, statements.getLast()).name());
         assertEquals(1, result.diagnostics().size());
         var diagnostic = result.diagnostics().getFirst();
@@ -298,6 +312,7 @@ class GdScriptParserRecoveryBoundaryTest {
         var source = "var p:\n\tget = g,\n\tget:\n\t\tvar local = [1 2]\n\tset = s\nvar after = 1\n";
         var result = facade.parse(source);
         var property = assertInstanceOf(VariableDeclaration.class, result.ast().statements().getFirst());
+        assertReferencePair(property);
         assertEquals(List.of(DiagnosticCodes.PROPERTY_DUPLICATE_GETTER, DiagnosticCodes.MISSING_SEPARATOR_COMMA),
                 result.diagnostics().stream().map(AstDiagnostic::code).toList());
         for (var diagnostic : result.diagnostics()) {
@@ -434,6 +449,14 @@ class GdScriptParserRecoveryBoundaryTest {
                 result.diagnostics().stream().map(AstDiagnostic::code).toList());
         assertSame(lambda, result.diagnostics().getLast().recovery().owner());
         assertEquals("function.signature", result.diagnostics().getLast().recovery().facet());
+    }
+
+    private static void assertReferencePair(VariableDeclaration property) {
+        assertEquals(List.of(PropertyAccessor.Kind.GET, PropertyAccessor.Kind.SET),
+                property.accessors().stream().map(PropertyAccessor::kind).toList());
+        assertEquals(List.of("g", "s"), property.accessors().stream()
+                .map(a -> assertInstanceOf(PropertyReferenceAccessor.class, a).target().name()).toList());
+        assertEquals(property.type() == null ? 2 : 3, property.getChildren().size());
     }
 
     private static DictionaryExpression dictionary(Object statement) {

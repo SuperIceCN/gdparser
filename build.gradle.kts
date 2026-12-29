@@ -6,7 +6,7 @@ plugins {
 }
 
 val defaultProjectGroup = "dev.superice"
-val defaultProjectVersion = "0.8.0"
+val defaultProjectVersion = "0.8.1"
 val requestedGroup = findProperty("group")?.toString()
 val requestedVersion = findProperty("version")?.toString()
 
@@ -34,7 +34,7 @@ repositories {
 }
 
 dependencies {
-    implementation("org.jetbrains:annotations:15.0")
+    implementation("org.jetbrains:annotations:24.0.1")
 
     testImplementation(platform("org.junit:junit-bom:5.10.0"))
     testImplementation("org.junit.jupiter:junit-jupiter")

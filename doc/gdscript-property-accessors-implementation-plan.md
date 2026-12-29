@@ -1,12 +1,11 @@
 # GDScript 属性 getter / setter：保留访问器 AST 的实施计划
 
-**状态：待实施。** 本文只规定计划和验收，不代表解析器已支持下述新节点。基线为 GDParser 0.8.0（`ab94917`），行号相对于该检出。以下
+**状态：P0–P4 已完成，双人复审通过。** 下文的旧行为和行号指 GDParser 0.8.0 基线（`ab94917`），实施结果以第 6 节为准。以下
 `ast/`、`gdscript/`、`serialize/` 分别相对于 `src/main/java/dev/superice/gdparser/frontend/`，同名测试位于 `src/test/java/`
 的对应包。
 
 目标是让调用者从 `GdScriptParserFacade.parse` 或 `parseStrict` 返回的 `VariableDeclaration`
-直接读出访问器，按书写顺序取得方法引用，或取得形参和可遍历的语句体。**不重新解析源码，不把访问器追加为类成员，也不把它塞进变量初始化器。
-**
+直接读出访问器，按书写顺序取得方法引用，或取得形参和可遍历的语句体。**不重新解析源码，不把访问器追加为类成员，也不把它塞进变量初始化器。**
 
 ## 1. 先定位信息丢失的位置
 
@@ -59,8 +58,8 @@ var after = 1
 | 同文件 `:1389–1480`，`gdscript_parser.h:1288–1318`         | 代码形式 `get:` / `get():` / `set(name):`，冒号后复用普通单行或多行 suite。setter 恰好一个裸标识符；方法引用也是裸标识符。只保留源码结构，不复制引擎合成的函数名、符号表和类型推导             |
 
 不移植 Godot 固定两次循环或其对坏项的提前退出。遵循 `doc/gdparser-0.7.1-issues-fix-plan.md` 的 I2–I5、R3.3 和归档
-`doc/archive/gdparser-0.7.1-issues-fix-plan-stage1-6-archive.md` §6.1：继续排空多余项，保住独立错误和健康兄弟。*
-*不借此重写现有合法性判定**，例如缩进引用尾逗号继续执行现有非法输入测试。局部 `var`、`const`、`obj.prop` 的
+`doc/archive/gdparser-0.7.1-issues-fix-plan-stage1-6-archive.md` §6.1：继续排空多余项，保住独立错误和健康兄弟。
+**不借此重写现有合法性判定**，例如缩进引用尾逗号继续执行现有非法输入测试。局部 `var`、`const`、`obj.prop` 的
 `AttributePropertyStep`、旧式 `setget` 不扩展；不检查目标方法是否存在、签名匹配、读写递归、返回值类型或运行时行为。
 
 ## 2. 拟定公开契约
@@ -292,7 +291,7 @@ script/run-gradle-targeted-tests.sh --gradle-task :test --tests 'GdScriptParserT
 ```bash
 ./gradlew :classes --no-daemon --info --console=plain
 script/run-gradle-targeted-tests.sh --gradle-task :test --tests NodeChildrenTest,ASTWalkerTest,AstCollectionFreezeTest,AstSexprSerdeTest
-script/run-gradle-targeted-tests.sh --gradle-task :test --tests GdScriptParserTest,GdScriptParserCorpusTest,GdScriptAstContractTest,GdScriptParserFacadeTest,GdScriptParserLineContinuationTest
+script/run-gradle-targeted-tests.sh --gradle-task :test --tests GdScriptParserTest,GdScriptPropertyAccessorTest,GdScriptParserCorpusTest,GdScriptAstContractTest,GdScriptParserFacadeTest,GdScriptParserLineContinuationTest
 script/run-gradle-targeted-tests.sh --gradle-task :test --tests GdScriptParserErrorRecoveryTest,GdScriptParserRecoveryBoundaryTest,GdScriptParserRangeInvariantTest,DiagnosticRecoveryFoundationTest
 script/run-gradle-targeted-tests.sh --gradle-task :test --tests GdCompletionContextTest
 script/run-gradle-targeted-tests.sh --gradle-task :explorer-web:test --tests GateJvmTest,ExplorerProjectionTest
@@ -305,3 +304,93 @@ Web 样例不自动证明新语法：未改 Web 时至少在现有页面输入 A
 各阶段只改授权范围，每批最多五个文件。按仓库规则并行调研和分组验证，写入同一 Gradle
 输出的命令串行执行。实施结束以结构、范围、恢复、兼容和消费端证据独立复核，不凭“编译成功”或“旧测试全绿”放行。对新增边界要求附最小输入、触发路径和对照结果；专用于非法输入的恢复规则用负例验证。若必须改变全局恢复算法、重构
 AST 层次或升级序列化协议，先隔离该问题，列出输入、因果链、影响及可选代价，待确认后再处理，其他独立阶段照常推进。
+
+## 6. 实施记录
+
+本轮获准修改 `explorer-web/` 的标签和相应测试。构建配置只按授权将 JetBrains annotations 版本改为 `24.0.1`。每阶段的测试数为本阶段定向结果，重复运行不累加。
+
+### P0 基线
+
+- [x] P0.1 在 `50d49c2` 重放 A、B 和两个样本。严格解析成功，A/B 的子节点与 §1 一致；Sample2 的 `render_distance` 无子节点，Sample9 的 `health`、`validated_name` 都只有类型和初值。原断言保留，结构反例在 P2/P3 接线前分别运行。
+- [x] P0.2 `AstSexprSerdeTest.legacyVariableDocumentsRemainCanonical` 固定旧写端输出的 `var x` 与 `var p:\n\tget:\n\t\t@export` 两份 compact 文本，不依赖新解析器生成预期。首次 `:compileJava` 因 15.0 只提供自动模块 `annotations` 失败；按授权改为提供 `org.jetbrains.annotations` 的 24.0.1 后，§5 基线 9 类 119 项通过，含新用例。
+- [x] P0.3 旧解析器错误对照如下，统一 LF、每级一 tab、尾接 `var after = 1\n`，实测 `after` 均在顶层。除注明者外 owner 是 `p / variable.property`。下列 `a:b` 是 UTF-8 半开范围，code 省略 `parse.`，顺序即报告顺序。各缩进项用 `var p:\n\t` 开头。
+  - R1 同行 `var p: get = g1, get = g2, set = s1, set = s2`：`property.duplicate_getter@17:20, property.duplicate_setter@37:40`。六组混写按 `mixedStyleAccessorsHaveOnePrimaryDiagnostic` 的顺序、去除前缀后：单条 `property.duplicate_getter`（18:21、21:24）、`property.duplicate_setter`（18:21、24:27）、`property.invalid_accessor`（18:21、21:24）。
+  - R2 `get =` 后接 `set(v): pass`：`property.invalid_accessor@12:13`；中间插入 `get = foo,` 并把末项换成 `set = s` 则另有 `property.duplicate_getter@15:18`。`set: pass`：`property.invalid_accessor@8:11, declaration.missing_name@8:11`。`set(v\n\tget = g,\n\tset = s`：`missing_closer.parameter_list@13:13, property.invalid_accessor@12:13, syntax.unexpected_token@13:14, property.duplicate_setter@25:28`。
+  - R2 `oops = q, get = g`、`get = g,`、`get = g,, set = s`、同行 `var p: get: return 1` 分别只有 `property.invalid_accessor`（8:12、15:16、16:17、5:6）；`get = g\n\tset = s` 只有 `missing_separator.comma@16:16`；`get:\n\tset(v): pass` 只有 `syntax.unexpected_token@12:13`。
+  - R3 `discardedAccessorStillReportsIndependentSuiteDamageAndDoesNotTaintNextAccessor`：`property.duplicate_getter@18:21, missing_separator.comma@39:39`。
+  - R4 `annotationsStayIsolatedInPropertySuitesAcrossStandaloneDirectives` 的坏输入：`syntax.unexpected_token@96:130, annotation.dangling@15:49`。混合 `@warning_ignore(1+)` / `@export`：`missing_expression.binary_right@32:33`（前一注解自身的 `annotation.arguments`）、`annotation.dangling@15:34, annotation.invalid_level@46:53`。R4a：`property.duplicate_getter@19:22, annotation.invalid_level@42:49, annotation.invalid_level@26:55`。
+  - R5 GET 内 `var = 1`、`var y = [1 2]`：`declaration.missing_name@15:18, missing_separator.comma@35:35`；普通函数 `func f():` 对照为 11:14、30:30，归两个局部声明的 `declaration.name` 和 `variable.initializer`。前置另一 `get:\n\t\tpass` 时先有 `property.duplicate_getter@21:24`，随后两错 28:31、48:48 仍归变量。`return a.`：`attribute.missing_name@23:24`。自身头和 R5a 各一条 `lexical.error`，分别在 13:15、44:46。
+  - R6 保留 GET、其内 `if true:`、前置 `get: pass` 的重复 GET 三组，第三组先报 `property.duplicate_getter@19:22`。各报 102 条 `syntax.unexpected_token`（首字节依次 15、27、26，步长 6、7、6，每条长 1），末条 `statement.too_many_errors`（624:625、737:738、635:636）无链接。
+
+**P0 双审修订（A、D）**：初版漏录同行硬换行、行内排空和重复注解，R4 的偏移也缺少完整上下文。逐项用未接线的解析器复测如下，默认仍接 `var after = 1\n`，后继存活；除显式例外均归 `p / variable.property`。
+
+- V3 `func f():\n\tvar x:\n` 报 `missing_type.variable@16:17`，归局部 `x / variable.type`。`var p: get = foo()\n` 报 `statement.trailing@16:18`，归 `p / statement.trailing`。
+- R2 `var p: get = g,\n` 报 `syntax.unexpected_token@14:15`，不同于缩进尾逗号；`var p:\n\tget:\n` 只报 `syntax.unexpected_token@12:13`。
+- R3 `rejectedInlineAccessorYieldsOnlyOuterPropertyCommas`：在 `var p:\n\tget = g,\n\t` 或 `var p: int: get = g, ` 后拼 `set(v): return f(1, 2), set = s\n`，分别只有 `property.invalid_accessor@18:21` 或 `@21:24`。体换为 `pass`、`return [1, 2]`、`return {1: 2, 3: 4}` 亦同。按原测试顺序（pass、调用、数组、字典）再追加 `, set = other`，第二条均为 `property.duplicate_setter`，缩进组 41:44、51:54、50:53、56:59，同行组 44:47、54:57、53:56、59:62。
+- R3 `lambdaInsideRejectedAccessorDoesNotEndTheNextFunctionInitializer` 的 `+` 和 `*` 两例只有 `property.invalid_accessor@18:21`，后继是函数 `after`。同行前缀接 `set(v): return (1` 时主错后另有 `missing_closer.grouping@38:38`，换为 `set(v):\n\tvar leaked = 1` 则仅主错。
+- R4 混合注解的原文是 `var p:\n\tget:\n\t\t@warning_ignore(1+)\n\tset(v):\n\t\t@export\n\t\tvar local = 1\n`。嵌套 `var p:\n\tget:\n\t\tif true:\n\t\t\t@export\n\t\t\tpass\n` 为 `annotation.invalid_level@27:34`。`class A:\n\tvar z:\n\t\tget = g # c\n\t\t\tpass\n` 为 `property.invalid_accessor@31:34`，归 `z / variable.property`。
+- R4 `var prop:\n` 后重复 200 次 `\tget:\n\t\tmatch x:\n\t\t\t@export\n`。399 条均归 `prop / variable.property`；第 0 至 199 组，除首组外先报 `property.duplicate_getter`（39:42 起，步长 28），每组均报 `annotation.invalid_level`（30:37 起，步长 28，末条 5602:5609）。
+- R4a 去掉首个 GET 只余两条 `annotation.invalid_level`（31:38、15:44）；R5a 前置 `get: pass` 则依次为 `property.duplicate_getter@19:22, lexical.error@55:57`。
+
+P0 复审：`review-expert-a`、`review-expert-d` 均已确认修订并通过。
+
+### P1 节点与持久化
+
+- [x] P1.1 新增两类访问器、变量列表和两个默认回调，保留七参/八参构造；`:classes` 已通过。
+- [x] P1.2 全节点反射样本、交错源序、剪枝与默认分派、形参约束和列表冻结均已验证。
+- [x] P1.3 两类访问器注册，读写端共享变量可缺省列表规则，旧文本可读、普通变量保持原输出。
+- [x] P1.4 手工树覆盖 SET 在前、单引用、完整往返、去范围模式和错误字段。`:classes` 与 §5 AST/serde 4 类 46 项通过，无跳过。
+
+P1 双审修订：A 提出的显式 `nil` 已复现，`(target (identifier-expression (name nil)))` 和 SET 参数 `(name "v") (range nil)` 曾生成无名或无范围的子节点。仅在新访问器构造时限制必需字段，不改变旧节点解码。A、D 均指出仅换标签会混入未知字段错误；现用本身合法的 `(accessors (list (pass-statement)))` 单独验证错类型，实测被拒于 `accessors[0]`。
+
+P1 复审：A、D 均通过。
+
+### P2 引用
+
+- [x] P2.1 保存关键字、引用目标及其字节范围。接线前 A 的访问器数量断言实测为 0 而非 2，接线后通过。
+- [x] P2.2 三个入口和缺 INDENT 提前返回均已接入；非拒绝项按序发布，方向占位与风格锁定仍独立。覆盖残头、重复、混写和后继成员。
+- [x] P2.3 LF/CRLF、重复中文目标、显式续行、分号、推断类型和 Sample2 验证通过；P1 修订后 AST/serde 47 项、P2 解析与恢复 121 项，合计 168 项均通过。
+
+P2 审阅：A 指出 `var p: get = g` 已在分派时确认等号；核对唯一调用点中间无消费后，直接推进该 token，保留缺方法名的恢复。
+
+P2 补测（D）：`var p: get = g1, get = g2, set = s1, set = s2` 两个错误应精确定位 17:20、37:40，在 `# 中文\r\n` 后为 27:30、47:50。嵌套类中 `@export var p: int: get = g`、`var get = 2`、`const C = 1` 及函数内 `var set = 1` 并存时，只有 `p` 有 GET；实测并分别加了范围和层级断言。
+
+P2 复审：7 类定向 62 项通过，A、D 均已确认。
+
+### P3 代码体与恢复
+
+- [x] P3.1 B 接线前实测 0 个访问器，接入套件后通过，三条入口共用读头与体构造。局部变量、分支和参数不提升到类体。
+- [x] P3.2 属性内按身份收集恢复注解，保留与排空路径都在冻结各层语句前去重。R4a 原树和两种完整格式往返均只见两条注解；合法独立指令、注释和 region 保留在对应体中。
+- [x] P3.3 保留体恢复局部声明、match 和嵌套 suite 的宿主，代码访问器绑定自身布局帧；自身头错误与排空回退仍归变量。200 个 GET 中首个 match 存活，后 199 个回退。R6 三组熔断分别归 GET、内层 if 或保持无链接。§5 前三组共 14 类 763 项通过，未跳过。
+
+**P3 双审修订**：以下均先经 `GdScriptParserFacade` 复现，错误输入用于检验容错。除 EOF 专例，体后均检查健康后继。
+
+- A、D：`var p:\n\tget:\n\t\t)\n\t\tpass` 中独立 `)` 原归变量，移入 `if true:` 仍然如此。现取最近的存活 `suite.body`，分别归 GET 和 if；同行 `pass )` 仍归 `pass / statement.trailing`，重复 GET 回退变量。
+- D：同一 GET 体中 `$foo//` 丢弃表达式后原绕过 GET；`var cb = func(x, x = func(): return =3): pass` 的内层返回值错误也越过签名。现保留原有套件授权链，分别归 GET 和外层 lambda 签名。未附着的注解仍单独回退变量。
+- A：`var p:\n\tget: pass\n\tget:\n\t\t@export(func():\n` 后接 102 行 `\t\t\tvar\n`、`\t\t\tpass)`。重复 GET 不发布，但恢复注解保留了 lambda，原熔断无链接。现在两种体均建立临时帧，交由已有可达性检查结算，熔断归 `LambdaExpression / suite.body`。无存活体的 R6 仍无链接。
+- A：GET 中 `@warning_ignore_start("unused_variable"` 缺 `)` 或错写 `]`，原以正常指令入体并干扰后续合法 start。属性内检查参数闭合结果；坏指令只进恢复列表，闭合错误归自身 `annotation.arguments`，正常指令仍入体。
+- D：GET 末行 `@warning_ignore_restore("missing") # tail`、`@export # tail`、`@warning_ignore("x") # tail` 的注释原漏到类体。现指令或前缀归变量，`# tail` 单独留在原块，下一行外层注释仍归外层。
+- D：补齐 R5 同一坏体的保留/排空对照（含中文 CRLF）、`return a.` 诊断范围、R6 三组各 102 个前置错误及熔断位置。EOF 补测最初误将 CR 计入换行诊断；对照 `GdTokenizerTest.crlfNewlinesAreNormalized`、同长 `func test():` 和 token 流确认 `NEWLINE` 只含 LF，空块仍锚定冒号末端。
+
+P3 首次复审：D 确认四项均已解决。A 确认原三项已解决，另发现完整闭合的坏指令也会污染后续状态。实测 GET 内 `@warning_ignore_start("unused_variable" §)` 或 `@warning_ignore_start("unused_variable", 1)` 后接同名合法 start，原错误之外还误报重复。现检查本条指令的语法、换行和全部参数，属性内仅在整条有效时提交本条涉及的警告名。start、restore、重复键、合法多参数均已对照，原例只剩首条自身的错误。根库 16 类 1,856 项通过（含补全和 CRLF 锚点）。
+
+P3 复审结论：A 对警告状态修订独立复测 15 组输入后通过。A、D 均已确认各自提出的问题解决，未调整全局恢复算法。
+
+### P4 消费端与文档
+
+- [x] P4.1 C1 的两处 `self` 接收者、替换范围和引用标识符均与矩阵一致，空实参为 `CALL_ARGUMENT`，替换区 `[24,24)`。另测未闭合调用和 CRLF 中文成员。`GdCompletionContextTest` 1,084 项全过，无需修改分析器；缺参数的 `set(|)` 仍是原有 token 分类限制。
+- [x] P4.2 JVM：A、B 和 `get: return a.` 后接正常 SET、`after` 加入共用样例。接线前两项投影断言实测出现通用 `Node`；增加两类访问器的 `kind=GET/SET` 标签后，参数、`Block`、错误标记、后继成员和节点截断均通过。`GateJvmTest`、`ExplorerProjectionTest` 共 47 项通过。
+- [x] P4.2 浏览器：使用本机 Chromium 147 实跑 `ParityBrowserTest` 和 `ExplorerPageBrowserTest`，16 项全过。27 个门禁样例中 23 个完全一致，含新增的三个属性样例；4 个既有 Unicode 差异按原清单验证，未增加例外。另在实际页面输入 A、B 和坏 getter，确认方向、字节范围、错误标记与健康兄弟，控制台无异常。
+- [x] P4.3 已按实际产物更新 `godot-java-parser-implementation.md` §3、§5.2、§9 和 `architecture-overview.md`，说明作用域、访问器结构、恢复归属、旧构造器和新旧读写端的兼容方向。移除旧的“只消费”说明。
+
+P4 文档审阅（A）：实测 `var p: get = foo()` 保留 `foo`，`()` 报 `parse.statement.trailing`，链接为 `p / statement.trailing`，已补充与列表错误的区别。手工合并访问器列表时，传入三项 GET，构造和完整序列化往返均保留三项；两份文档现明确 0–2 项及源序是解析器产物的保证，不是构造器的语法约束。
+
+P4 补测（D）：`get: return a.` 的点号诊断 `[21,22)` 与缺名标记 `[22,22)` 经 facade 及页面验证，投影测试现分别断言。另实测 GET 中 `@warning_ignore(1+)` 的实参错误归注解、悬空错误归变量，已在 §9 明确区别。
+
+P4 复审结论：A、D 均已确认文档修订及范围断言；Web JVM 复测 47 项通过。
+
+### 最终验收
+
+最后一轮代码修订后，根库定向 1,856 项（§5 四组及 `GdTokenizerTest.crlfNewlinesAreNormalized`）、Web JVM 47 项、Chromium 16 项，共 **1,919 项通过，无失败、错误或跳过**。浏览器复测仍为 23 个完全匹配、4 个原有差异。未实施全局恢复、AST 层次或协议重构，无待确认的架构问题。
+
+环境说明：IntelliJ 检查仍报告 `gdparser` 未读取 `org.jetbrains.annotations`，部分文件检查超时。已核实 `module-info.java` 和编译后的 `module-info.class` 都有该 `requires`，Gradle 使用授权的 `24.0.1` 编译和定向测试通过；未改 IDE 配置。

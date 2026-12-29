@@ -31,6 +31,9 @@ import dev.superice.gdparser.frontend.ast.MissingAttributeStep;
 import dev.superice.gdparser.frontend.ast.Parameter;
 import dev.superice.gdparser.frontend.ast.PassStatement;
 import dev.superice.gdparser.frontend.ast.Point;
+import dev.superice.gdparser.frontend.ast.PropertyAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyBlockAccessor;
+import dev.superice.gdparser.frontend.ast.PropertyReferenceAccessor;
 import dev.superice.gdparser.frontend.ast.Range;
 import dev.superice.gdparser.frontend.ast.RecoveredInfixExpression;
 import dev.superice.gdparser.frontend.ast.ReturnStatement;
@@ -356,6 +359,90 @@ class AstSexprSerdeTest {
     }
 
     @Test
+    void legacyVariableDocumentsRemainCanonical() {
+        // Historical wire data must not depend on what the current parser chooses to publish.
+        var plain = """
+                (source-file (statements (list (variable-declaration (kind VAR) (name "x") (type nil) (value nil) \
+                (isStatic false) (sourceNodeType "variable_statement") (range (range (startByte 0) (endByte 5) \
+                (startPoint (point (row 0) (column 0))) (endPoint (point (row 0) (column 5)))))))) \
+                (range (range (startByte 0) (endByte 5) (startPoint (point (row 0) (column 0))) \
+                (endPoint (point (row 0) (column 5))))))""";
+        var damaged = """
+                (source-file (statements (list (variable-declaration (kind VAR) (name "p") (type nil) (value nil) \
+                (isStatic false) (sourceNodeType "variable_statement") (range (range (startByte 0) (endByte 22) \
+                (startPoint (point (row 0) (column 0))) (endPoint (point (row 2) (column 9))))) \
+                (recoveryAnnotations (list (annotation-statement (name "export") (arguments (list)) \
+                (range (range (startByte 15) (endByte 22) (startPoint (point (row 2) (column 2))) \
+                (endPoint (point (row 2) (column 9))))))))))) (range (range (startByte 0) (endByte 22) \
+                (startPoint (point (row 0) (column 0))) (endPoint (point (row 2) (column 9))))))""";
+
+        assertEquals(plain, serializer.serialize(new GdScriptParser().parse("var x").ast()));
+        for (var text : List.of(plain, damaged)) {
+            var tree = deserializer.deserialize(text);
+            var variable = assertInstanceOf(VariableDeclaration.class, tree.statements().getFirst());
+            assertEquals(List.of(), variable.accessors());
+            assertEquals(text.equals(plain) ? List.of() : List.of("export"),
+                    variable.recoveryAnnotations().stream().map(AnnotationStatement::name).toList());
+            assertEquals(text, serializer.serialize(tree));
+        }
+    }
+
+    @Test
+    void propertyAccessorsKeepTheirKindAndOrderAcrossWireFormats() {
+        var tree = accessorTree(span(2, 30));
+        var compact = serializer.serialize(tree);
+        assertTrue(compact.contains("(property-reference-accessor "));
+        assertTrue(compact.contains("(property-block-accessor "));
+        for (var text : List.of(compact, serializer.serializePretty(tree))) {
+            var restored = deserializer.deserialize(text);
+            assertEquals(tree, restored);
+            assertEquals(compact, serializer.serialize(restored));
+        }
+        var withoutRanges = serializer.serializePretty(tree, AstSexprSerializer.PrettyMode.OMIT_RANGE);
+        assertEquals(accessorTree(span(0, 0)), deserializer.deserialize(withoutRanges));
+        assertThrows(IllegalArgumentException.class,
+                () -> deserializer.deserialize(compact.replace("(accessors ", "(accessors (list)) (accessors ")));
+    }
+
+    @Test
+    void accessorListRejectsForeignNodesAndExplicitlyNullIdentifiers() {
+        var document = """
+                (source-file (statements (list (variable-declaration (kind VAR) (name "p")
+                  (type nil) (value nil) (isStatic false) (sourceNodeType "variable_statement")
+                  (accessors (list %s))))))""";
+        var wrongKind = assertThrows(IllegalArgumentException.class,
+                () -> deserializer.deserialize(document.formatted("(pass-statement)")));
+        assertTrue(wrongKind.getMessage().contains("accessors[0]"));
+
+        var reference = "(property-reference-accessor (kind GET) (target (identifier-expression %s)))";
+        var setter = """
+                (property-block-accessor (kind SET)
+                  (parameter (parameter %s (type nil) (defaultValue nil) (variadic false)))
+                  (body (block (statements (list)))))""";
+        for (var template : List.of(reference, setter)) {
+            var valid = document.formatted(template.formatted("(name \"v\")"));
+            assertEquals(span(0, 0), deserializer.deserialize(valid).statements().getFirst().range());
+            for (var invalid : List.of("(name nil)", "(name \"v\") (range nil)")) {
+                var text = document.formatted(template.formatted(invalid));
+                assertThrows(IllegalStateException.class, () -> deserializer.deserialize(text));
+            }
+        }
+    }
+
+    private static SourceFile accessorTree(Range range) {
+        var setter = new PropertyBlockAccessor(PropertyAccessor.Kind.SET,
+                new Parameter("v", null, null, false, range), new Block(List.of(new PassStatement(range)), range), range);
+        var getter = new PropertyBlockAccessor(PropertyAccessor.Kind.GET, null,
+                new Block(List.of(new ReturnStatement(new IdentifierExpression("v", range), range)), range), range);
+        var reference = new PropertyReferenceAccessor(PropertyAccessor.Kind.GET, new IdentifierExpression("read", range), range);
+        return new SourceFile(List.of(
+                new VariableDeclaration(DeclarationKind.VAR, "x", null, null, false,
+                        "variable_statement", range, List.of(), List.of(setter, getter)),
+                new VariableDeclaration(DeclarationKind.VAR, "y", null, null, true,
+                        "variable_statement", range, List.of(), List.of(reference))), range);
+    }
+
+    @Test
     void shouldOmitEmptyRecoveryAnnotationsAndRoundTripNonEmptyRecoveryAnnotations() {
         var tiny = span(0, 1);
         var cleanVar = new VariableDeclaration(
@@ -365,6 +452,7 @@ class AstSexprSerdeTest {
         var cleanPretty = serializer.serializePretty(cleanAst);
         assertFalse(cleanCompact.contains("recoveryAnnotations"), () -> cleanCompact);
         assertFalse(cleanPretty.contains("recoveryAnnotations"), () -> cleanPretty);
+        assertFalse(cleanPretty.contains("accessors"), () -> cleanPretty);
         assertEquals(cleanAst, deserializer.deserialize(cleanCompact));
         assertEquals(cleanAst, deserializer.deserialize(cleanPretty));
 
@@ -377,7 +465,14 @@ class AstSexprSerdeTest {
                 """);
         var propVar = assertInstanceOf(VariableDeclaration.class, parsed.ast().statements().getFirst());
         assertEquals(2, propVar.recoveryAnnotations().size());
-        assertEquals(List.<Object>copyOf(propVar.recoveryAnnotations()), propVar.getChildren());
+        var getter = assertInstanceOf(PropertyBlockAccessor.class, propVar.accessors().getFirst());
+        var setter = assertInstanceOf(PropertyBlockAccessor.class, propVar.accessors().getLast());
+        assertEquals(PropertyAccessor.Kind.GET, getter.kind());
+        assertEquals(PropertyAccessor.Kind.SET, setter.kind());
+        assertEquals(List.of(getter, propVar.recoveryAnnotations().getFirst(),
+                setter, propVar.recoveryAnnotations().getLast()), propVar.getChildren());
+        assertTrue(getter.body().statements().isEmpty());
+        assertTrue(setter.body().statements().isEmpty());
 
         var compact = serializer.serialize(parsed.ast());
         var pretty = serializer.serializePretty(parsed.ast());
