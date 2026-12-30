@@ -50,7 +50,8 @@ public final class GdScriptParserFacade {
     /// `byteOffset` is a UTF-8 byte offset, clamped to the physical source bounds.
     public @NotNull CompletionContext parseCompletionContext(@NotNull String source, long byteOffset) {
         Objects.requireNonNull(source, "source must not be null");
-        return CompletionContextAnalyzer.analyze(source, parse(source).ast(), byteOffset);
+        var parsed = new GdScriptParser().parseWithAnchors(source);
+        return CompletionContextAnalyzer.analyze(source, parsed.result().ast(), byteOffset, parsed.anchors());
     }
 
     /// Standalone token stream from `GdTokenizer.scan()` up to and including the EOF token.

@@ -394,3 +394,269 @@ P4 复审结论：A、D 均已确认文档修订及范围断言；Web JVM 复测
 最后一轮代码修订后，根库定向 1,856 项（§5 四组及 `GdTokenizerTest.crlfNewlinesAreNormalized`）、Web JVM 47 项、Chromium 16 项，共 **1,919 项通过，无失败、错误或跳过**。浏览器复测仍为 23 个完全匹配、4 个原有差异。未实施全局恢复、AST 层次或协议重构，无待确认的架构问题。
 
 环境说明：IntelliJ 检查仍报告 `gdparser` 未读取 `org.jetbrains.annotations`，部分文件检查超时。已核实 `module-info.java` 和编译后的 `module-info.class` 都有该 `requires`，Gradle 使用授权的 `24.0.1` 编译和定向测试通过；未改 IDE 配置。
+
+## 7. 后续计划：可扩展的语法锚点与属性访问器补全（方案 C）
+
+**状态：P5–P9 已实施并通过双人复审，基线 GDParser 0.8.1。** §1–§6 是已完成的 AST 工作及其历史记录。P4.1 中
+`set(<caret>)` 的既有限制从 P5 起成为修复目标，不回改原验收结果。下文行号指 0.8.1，输入记法沿用 §4。
+本轮交付的是**补全上下文**，不生成候选，不增加公开 `Kind`，不改变语法、AST 发布条件、诊断或序列化。
+
+### P5. 先固定行为与边界
+
+用 `GdScriptParserFacade.parseCompletionContext` 复现，再用同一源码的 `parse` 检查访问器与诊断。
+0.8.1 实测（非修复后结果），下表各行均以 `var p:\n\t` 开头：
+
+| 后续源码                        | UTF-8 光标 | 0.8.1           | 目标               | 说明                     |
+|-----------------------------|----------|-----------------|------------------|------------------------|
+| `set(<caret>`               | 12       | `CALL_ARGUMENT` | `PARAMETER_NAME` | 未闭合，尚无 SET 节点          |
+| `set( <caret> ): pass`      | 13       | `CALL_ARGUMENT` | `PARAMETER_NAME` | 缺名称，不发布 SET            |
+| `get(<caret>): pass`        | 12       | `CALL_ARGUMENT` | `UNKNOWN`        | GET 的括号不接受参数           |
+| `set(v): <caret>`           | 16       | `UNKNOWN`       | `SUITE_START`    | SET 为 `[8,15)`，光标已在节点外 |
+| `set(v): <caret>\n\t\tpass` | 16       | `UNKNOWN`       | `SUITE_START`    | 完整输入，零诊断               |
+| `set(\n\tget: <caret>`      | 19       | `CALL_ARGUMENT` | `SUITE_START`    | GET 已保留，上一行的调用误判仍在生效   |
+
+**根因与分工。** `GdScriptParser.java:8010–8051,8207–8284` 在参数齐备前已知道访问器身份；残头不一定发布节点。
+`CompletionTokenStream.java:310–341,386–414` 仅将函数和 signal 参数表认作签名，把 `set` / `get` 后的 `(` 当调用，
+只在函数帧的 `RETURN_TYPE` 后开体入口。`CompletionContextAnalyzer.java:37–80` 查不到空槽时会回退到最内层调用或
+`UNKNOWN`。因此由解析器记录已确认的语法事实，补全流确定括号角色和空槽边界，分析器保持原优先级。
+不从 `pathAt`、空 `Block`、诊断文本或行首正则反推声明，不伪造 `Parameter`，不延长节点范围。
+语法依据见 §1 的 Godot 对照、§2.2 与 `ast/PropertyBlockAccessor.java:19–27`；空槽规则见
+`doc/pure-java-recovery-and-completion-plan.md` §4.4。下列访问器分类是本次有意扩展，不是 Godot 候选行为的移植。
+
+**出口：** 在同包新建 `GdAccessorCompletionTest`，用 §8 的固定预期分别验证参数和体入口；
+先保存失败输入、实际分类及范围，再在 P8 按组转绿，不把误判写成期望或禁用测试。已有普通函数、真实调用、C1 对照应一直通过。
+
+### P6. 建立可复用的包内锚点通道
+
+1. 在 `gdscript/` 内定义小型 `SyntaxAnchor` 接口和只读 `SyntaxAnchors` 集合（名称为建议）。
+   公共部分仅要求**实际 token 的 UTF-8 起始字节与预期 token 类型**。具体事实用各自的不可变 record 表达；
+   访问器方向、参数表终点等不升格为所有锚点的可空字段。无 `CompletionContext.Kind`、AST 身份、诊断链接、可变帧或源码副本。
+2. `GdScriptParser` 将现有解析主体收敛为共用的内部路径。包内按需入口在一次容错解析中同时取得原
+   `AstMappingResult` 与冻结的锚点；普通 `parse`、`parseStrict` 不启用收集，不构造逐条锚点。
+   `GdScriptParserFacade.parseCompletionContext` 把同次源码、AST、锚点和原偏移传给分析器，仍只执行一次主解析和现有的补全扫描。
+   既有无锚点构造器和分析入口委托空集合，不新增公开重载，不在 facade、全局或线程局部保存结果。
+3. 收集器只属于本次调用。按真实 token 源序追加，需等闭合才能定界时在 opener 处预留位置，封口后才冻结，
+   不暴露未决对象。解析器已有收尾检查完成后再交付；异常退出丢弃本次数据，借用的实例字段在 `finally` 清理。
+   `GdScriptParser.java:297–427` 的顺序复用、结构栈平衡及 `finalizeDiagnostics` 语义不变。
+4. `CompletionTokenStream` 为每次扫描创建独立的单向读取位置。按字节分组，允许不同种类的事实落在同一 token；
+   仅消费字节与类型都匹配的事实，不按两个扫描器的序号对齐。跳过不认识的种类、过期位置和不匹配项，不把它们挪给下一个 token。
+   同位置同类不应重复，测试约束生产者唯一性；冲突时放弃冲突项，不覆盖其他种类。布局、错误和合成 EOF 不是锚点目标。
+5. **扩展验收：** 用测试专用的非访问器 record 与访问器事实同位置、不同位置混排，验证冻结后独立读取、同位共存、
+   未识别事实不改变分类、错位不串用。以后新增一种事实只需定义载荷、在对应语法分支采集并由需要的消费者解释，
+   不改通道、门面签名或 AST。首批不迁移 `func`、signal、类型、字典等现有逻辑，不引入插件注册表或通用事件总线。
+
+**出口：** 新建 `GdSyntaxAnchorTest` 检查空集合、同位多种事实、输入隔离、同一 parser 先坏后好及共享 facade 并发调用。
+新旧入口对同一源码的 AST、诊断码/顺序/范围一致；恢复链接按各自 AST 内的 owner 身份及 facet 验证，不跨代比较引用。
+尚未接入访问器消费者，P5 的新目标此时不要求通过。
+
+### P7. 首批生产者：访问器声明头
+
+只观察现有消费路径，不增加前瞻、`advance`、同步、诊断或新恢复帧。按下列两类事实实现，所有位置都来自真实 token：
+
+| 事实                   | 采集时机与载荷                                                      | 不能依赖                                 |
+|----------------------|--------------------------------------------------------------|--------------------------------------|
+| `AccessorParameters` | 真实 `(`、关键字起点、GET/SET、正常分派或被拒、结束字节及结束原因（匹配、错闭合、恢复退出、硬换行、EOF）  | 参数名、右括号或 AST 必须存在                    |
+| `AccessorBodyColon`  | 已接纳且 `retain = indented && completeHeader` 的真实 `:`，附关键字起点与方向 | `body` 是否为空、是否有诊断、是否存在 `layoutFrame` |
+
+1. `parseProperty(true)` 确认属性缩进并分派块式头后，在 `parsePropertyAccessor` 成功消费 `(` 时即记录起点，
+   在 `consume(IDENTIFIER)` **之前**保住 SET 身份。`get()` 同样记录，`get:` 不造括号。即使缺名、缺 `)`、
+   缺 `:`，也要保留已识别括号的事实。`get =` 残头不锁形式，后续被接纳的 SET 仍有资格；残头占方向的规则不变。
+2. 在 `consumeCloser` 前后区分真正匹配、被消费的错闭合及未消费的退出 token（`GdScriptParser.java:3080–3152`）。
+   匹配或替换取实际 closer 的起点；恢复退出取首个不属于参数表的 token 起点，不把它吞入头部；遇真实换行止于该换行，
+   合成 EOF 布局按物理源末端处理。不能用 `previous.endByte()` 抹掉 `set(   <caret>` 的尾空白。
+   `retain` 成立时在 `parseIsolatedSuite` **之前**捕获真实冒号，避免 suite 推进后取错 `previous`。
+3. `parseProperty` 的重复或混用形式分支不会调用正常的访问器解析。**拒收标记不受 `needIndent` 限制**：
+   `parseProperty(true)` 的缩进块和 `parseProperty(false)` 的同行引用列表都可能进入此分支。仅对已识别的被拒块式 `get/set`，
+   在 `drainUnexpectedPropertyAccessor` 入口标记紧接关键字的真实 `(`。不标记引用式目标、陌生项或被排空体内的调用。
+   被拒头只排除实参回退，不开形参和体入口槽。
+   `localParens` 回零的 `)` 或更早的头部退出只提供**最晚上界**（锚点结束原因另记为拒收上界，不是已匹配）；
+   最迟止于硬换行/EOF，不使用整个排空结果的 `endByte`。三类括号独立计数，不能用来证明配对。若补全流已错闭合
+   或截断，较早的终点优先，后来的上界不得重新配对、延长范围或弹出其他帧。保留原排空算法。
+4. 引用式、局部变量、缺失属性缩进及同行非法块头（如 `var p: set(v): pass`）不授予新槽。
+   只依赖解析器实际分派，不把 `set` / `get` 改为关键字。正常头与被拒头都不改变 §2.2 的发布、占位、锁形式及恢复归属。
+
+**出口：** 在 `GdSyntaxAnchorTest` 按 §8 对照每个锚点的种类、字节、方向、结束原因和数量；单测残头虽无 AST 仍有括号、
+完整头缺体仍有冒号、拒收头只有非调用标记。加入 `GdScriptParserRangeInvariantTest` 中被拒未闭头与健康兄弟的原始样例，
+对照开关收集前后的 `variable.property`、`suite.body` 及 §4 的 R4a/R5a，不能引入新诊断或泄漏。
+
+### P8. 在补全流消费事实，按两组交付
+
+1. **参数表。** 在 `accept` 的 `isCalleeEnd` 回退之前赋予带标记的 `(` 专用访问器角色；区分 SET、GET 与被拒头。
+   不复用普通 `SIGNATURE` 或假造函数帧。只有正常 SET 在 `(` 处执行一次 `openGap`，owner 和 entry 都是该 opener，
+   种类为 `PARAMETER_NAME`。GET 与被拒头仅为非调用。SET 只绑定首个裸名字，不因 `,`、`...`、`:`、`:=` 或 `=` 开放
+   更多形参、类型、推断初值或默认值槽，不进入 `RETURN_TYPE`。核对 `typeColonOwner`、`isParameterStart`、
+   `isExpressionCloser`、`isPrimaryEnd`、`isCalleeEnd` 和 receiver 回扫，声明的 `)` 不作为调用结果或表达式接收者。
+2. **括号退出。** `pushDelimiterFrame` 现默认开启多行；访问器应像解析器 `pushBracketedFrame(..., false, false, ...)`
+   一样只继承布局。只在有效范围内按现有规则精确配对时写双向 `partner`，含拒收上界恰为真实配对 `)` 的情形。
+   错闭合按替换处理，不写 `partner`；未消费 token 引发的恢复退出在该 token 起点截断（不含该点），由外层处理该 token。
+   光标在 `)` 前、硬换行开始处和物理 EOF 仍在未填首槽范围内；显式反斜杠续行不算硬换行。
+   到达访问器终点时须能定位仍活跃的所属帧，即使栈顶是子调用。尤其在 `accept` 判定是否抑制硬换行**之前**检查上界：
+   对头内尚未闭合的所有子定界符及访问器本身先逐个写有效终点与包含性，再统一退栈并同步各类 opener 索引、缩进和类型状态。
+   硬换行前的真实调用槽保留，换行后不再有效；不波及外层和已结束的帧。只弹栈不够，`enclosingParen` 会按历史 entry 的
+   `isWithinEffectiveEnd` 回查。不得让远处 `)` 或 oracle 的推测配对延长已结束的范围。
+3. **体入口。** 在带 `AccessorBodyColon` 的真实 `:` 上创建 `SUITE_START`，owner 用同次扫描中对应的访问器关键字索引，
+   entry 用冒号索引，不能用已闭合的 `(`。用源序索引或固定长度头部的有界匹配确认 owner，不按每个冒号回扫整个属性。
+   复用 `endPreviousGapAt`、`cursorGap`、硬停止和错误截断；无需扫描 body 或接管普通函数的生命周期。
+4. **优先级。** 保持注释/字符串内部排除，类型、成员、已有名字和 AST 标识符优先；仅在无名字时查空槽，之后才是
+   最内层真实调用。新空槽均返回光标处的 UTF-8 零宽替换区和空 receiver。不得在分析器末尾按文本改写 `UNKNOWN` 或 `CALL_ARGUMENT`。
+
+**出口：** 先通过 §8 的参数与非调用组，再通过体入口、恢复与兼容组。`set(\n\tget: <caret>` 除分类外还要断言
+前一 opener 的有效终点、无错误配对和 GET 的锚点，不能只靠更高优先级的 `SUITE_START` 掩盖泄漏。
+
+### P9. 验证兼容性、复杂度与文档
+
+- §8 的新槽经公开入口与“同一份锚点 + 空 AST”双路径验证。保留原 `CompletionContextAnalyzer.analyze(source, emptyAst(), offset)`
+  和无锚点 `CompletionTokenStream` 的既有对照，不改旧期望。**无 AST 不等于无锚点**：裸 token 路径不承担新增访问器语法识别。
+- 对 256、512、1024、2048 个连续属性分别构造健康头、残头后接 GET、重复项及正常调用混排。用计数器核对收集、冻结、读取
+  随 token 和事实数线性增长，每个流的锚点读取位置不回退；不得对每个锚点另扫全文件或重解析。保留
+  `GdCompletionContextTest:1111–1158` 每流 oracle 扫描至多一次、指定同排错闭合为零、receiver 步数 `2n..8n+8`、
+  `hardStopScanSteps >= n` 和重复分析结果稳定的原有门槛，不把 receiver 门槛套在新计数器上。
+- 实现与验证后才更新 `CompletionContext.Kind` 的 `///`、`doc/architecture-overview.md` §2 和
+  `doc/godot-java-parser-implementation.md` §12，说明 SET 单参数、GET 无参数、同逻辑行体入口、恢复及无锚点边界。
+  不改旧五值投影，不宣称编辑器已生成候选。保留 P0–P4 历史，新增实施记录与本次计划评审分开。
+
+**出口：** §8 验收组与 §9 定向检查完成，无未解释的退化；按实际运行记录命中数、失败、跳过、环境阻塞和评审结果，
+不以 §6 的历史通过数作为本轮证明。
+
+## 8. 补全验收矩阵
+
+以下用 `<caret>` 表示移除后的位置；除注明完整源码外，每段前置 `var p:\n\t`。同组变体分别测，不把光标标记传给解析器。
+
+| 组              | 输入或变体                                                                                                                                                                   | 目标与反例                                                                                                                                        |
+|----------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------|
+| C2 首槽          | `set(<caret>`、`set( <caret>`、`set(<caret>)`、`set( <caret> ): pass`、`set ( <caret>  v ): pass`                                                                           | `PARAMETER_NAME`，包括 EOF、右括号前及尚未触及名字的空白                                                                                                       |
+| C3 名字          | `set(<caret>value)`、`set(va<caret>lue)`、`set(value<caret>)`，各接 `: pass`                                                                                                 | `IDENTIFIER`，替换整个 `value`；`set(value <caret>): pass` 为 `UNKNOWN`                                                                             |
+| C4 受限签名        | `get(<caret>`、`get(<caret>): pass`、`set(v, <caret>)`、`set(...<caret>)`、`set(v: <caret>)`、`set(v = <caret>)`、`set(v := <caret>)`                                         | `UNKNOWN`，非实参、非第二形参、非类型/初值槽；`set(v = f(<caret>))` 的内层仍是 `CALL_ARGUMENT`                                                                      |
+| C5 体入口         | `get:`、`get():`、`set(v):` 后紧接光标或空格、tab 再接光标；分别接 EOF、换行及合法体、`# c\n\t\tpass`、两个空格再接 `pass`                                                                                | `SUITE_START`，与 `func f(v):` 同位置对照；`set(): <caret>`、`set(v]: <caret>` 不开槽                                                                    |
+| C6 优先级         | `set(v): <caret>pass`、`set(v): <caret>x = 1`、`get: return self.na<caret>`、`set(v): f(<caret>)`                                                                          | 分别为 `UNKNOWN`（紧贴关键字）、`IDENTIFIER`、`MEMBER_ACCESS`（receiver 为 `self`）、`CALL_ARGUMENT`；另跑 C1                                                   |
+| C7 边界          | `set(\n\t\t<caret>): pass`、`get:\n\t\t<caret>`、`set(v): pass <caret>`、`set(v): # <caret>c`、`set(v): § <caret>`                                                          | `UNKNOWN`；另测字符串内部、未闭字符串、词法错误前后。将参数或冒号后的换行改为显式反斜杠续行，空槽分别为 `PARAMETER_NAME`、`SUITE_START`                                                      |
+| C8 恢复          | `set(\n\tget: <caret>`、`set(\n\tget(): <caret>`、`get =\n\tset(<caret>): pass`                                                                                           | 前两者 `SUITE_START`，后者 `PARAMETER_NAME`。再测 `set( <caret>\n\tget: return 1` 为 `PARAMETER_NAME`，后继 GET 内 `f(<caret>)` 是真实调用                      |
+| C9 拒收          | `set(v): pass\n\tset(<caret>`、`get: return p\n\tget(<caret>): pass`、`get = read,\n\tset(<caret>`、`set(v): pass\n\tset(w): <caret>`                                      | 均 `UNKNOWN`。重复 SET 的同行体和缩进体内 `self.set(<caret>)` 均为 `CALL_ARGUMENT`；诊断及存活的第一项不变                                                              |
+| C10 非访问器（完整源码） | `func f():\n\tset(<caret>)`、`func f():\n\tif obj.set(<caret>): pass`、`var p = set(<caret>)`、`var d = {set(<caret>): 1}`                                                 | 均 `CALL_ARGUMENT`；`var d = {set(v): <caret>}` 为 `IDENTIFIER`，`var p: <caret>` 为 `TYPE_POSITION`，`func set(<caret>): pass` 为 `PARAMETER_NAME` |
+| C11 组合（完整源码）   | `class C:\r\n\tstatic var 量 := 0:\r\n\t\tset( <caret>): pass`、`var p: int = 0:\n\tget: return p\n\tset(v): <caret>`、`var p := {"k": func(): return 1}:\n\tset(<caret>)` | 分别为 `PARAMETER_NAME`、`SUITE_START`、`PARAMETER_NAME`。覆盖两种顺序、注解、含 emoji 的前置注释、中文参数、CRLF 与 LF                                                   |
+
+**C4、C9 还要检查内部边界。** 下列为完整输入，字节位置不含 `<caret>`。分别断言解析器事实、带锚点的流及公开入口，
+不能只看最终 `kind`。
+
+- **C4 同行提前退出：** `var p:\n\tset(v = f(<caret>))`。外层 `(` 在字节 11，`effectiveEnd = 14`（`=` 起点，不含），
+  `partner = -1`，末尾 `)` 不得补配。内层 `f()` 的 17、18 是正常双向配对，光标 18 为 `CALL_ARGUMENT`。
+- **C9 同行拒收：** `var p: int: get = g, set(<caret>): pass`。光标 25 为 `UNKNOWN`，24 处 `(` 有拒收标记，
+  26 处 `:` 无体入口事实。保留 GET 引用 `g` 和唯一 `parse.property.invalid_accessor`，不发布 SET。
+- **C9 错闭合：** `var p:\n\tset(v): pass\n\tset(w]<caret>)`。第二个 `(` 在 25，排空计数到 28 才回零，但实际
+  `effectiveEnd = 27`（`]` 起点），无 `partner`；28 处 `)` 仍未配对，光标为 `UNKNOWN`。
+- **C9 嵌套退出：** `var p:\n\tset(v): pass\n\tset(f(\n\tget: return 1 `（末尾一个空格）。在 `f(` 后换行前为
+  `CALL_ARGUMENT`，紧贴 `get:` 后、空格前为 `SUITE_START`，末尾为 `UNKNOWN`。25、27 处两个 opener 的有效终点
+  均为 28（含换行前的光标），均无 `partner`。追加 `\n))` 后原三处结果不变，远处两个 `)` 也不能与它们配对；
+  第一项 SET 和后继 GET 保留，另核对多余闭合符诊断。
+
+逐字符输入和删除 `set(` 到 `set(value): pass`，验证正在输入与回删时的分类；再截断至每个合法 UTF-8 边界，检查终止、
+范围与恢复。断言完整 `kind`、替换起止字节及零基行/字节列、receiver 有无及其范围。严格/容错对照沿用 §4；
+合法体、缺体、拒收及词法错误分别检查，不从补全成功推断源码合法。
+
+## 9. P5–P9 的检查命令与评审
+
+在 §5 的环境逐组执行，新增类先建后运行。P5 先单跑 `GdAccessorCompletionTest` 固定失败差异，P6–P7 跑锚点与解析组，
+P8 跑全部补全组，P9 对最终实现汇总相关组。核对每次生成的 XML 中的类名与用例数，不跨重复运行累加。
+
+```bash
+script/run-gradle-targeted-tests.sh --gradle-task :test --tests GdAccessorCompletionTest
+script/run-gradle-targeted-tests.sh --gradle-task :test --tests GdSyntaxAnchorTest,GdScriptPropertyAccessorTest,GdScriptParserFacadeTest,GdScriptParserLineContinuationTest
+script/run-gradle-targeted-tests.sh --gradle-task :test --tests GdScriptParserErrorRecoveryTest,GdScriptParserRecoveryBoundaryTest,GdScriptParserRangeInvariantTest,DiagnosticRecoveryFoundationTest
+script/run-gradle-targeted-tests.sh --gradle-task :test --tests GdCompletionContextTest,GdAccessorCompletionTest,GdSyntaxAnchorTest,GdTokenizerTest.crlfNewlinesAreNormalized
+./gradlew :explorer-web:generateJavaScript --no-daemon --info --console=plain
+```
+
+最后一条验证共用解析路径在 TeaVM 下仍能编译，不证明浏览器或编辑器候选行为。Web 当前只调用普通 `parse`；
+如出现投影差异按 §5 复核，不扩展 Web 功能。沿用 §5 的串行构建、授权、每批文件上限和超范围处置规则，P4 的临时授权不延续。
+实施时逐阶段记录最小输入、证据、修复与回归结果；由 `review-expert-a`、`review-expert-d` 并行独审，核实问题，
+修订后交原评审复核。涉及全局恢复、AST 层次或协议重构的事项先报告并等待确认。
+
+### 计划评审记录（仅文档）
+
+首轮两位评审均要求补齐恢复验收。按 §8 的四个输入复核 0.8.1 JAR：
+
+- A：同行混用的 SET 在 25 返回 `CALL_ARGUMENT`；`set(v = f(...))` 内层分类虽正确，外层 11 却与 19 配对。已补 P7 的同行分支与 C4/C9 结构断言。
+- D：`set(w])` 的补全流已在 27 截断，排空计数却到 28 才归零，P7 明确后者仅为上界。嵌套样例中两个 opener 的终点均为 `-1`，
+  GET 的 `return 1 ` 后仍为 `CALL_ARGUMENT`；追加远处 `))` 后两者甚至跨行配对。P8 和 C9 已要求同步截断并保留换行前真调用。
+
+**计划复审：** `review-expert-a` 与 `review-expert-d` 均为 `APPROVE`，四项验收缺口已闭环，无待决阻塞。此结论仅针对方案，不代表 P5–P9 已实施或测试通过。
+
+## 10. P5–P9 实施记录
+
+### P5 公开入口基线
+
+- [x] P5.1 新建 `GdAccessorCompletionTest` 覆盖 §8 的分类与 UTF-8 范围，含既有名字、真实调用及普通函数对照。
+- [x] P5.2 在生产代码改动前单跑该类：111 项，37 通过，74 个预期失败，无错误或跳过。`set(<caret>` 实得 `CALL_ARGUMENT [12,12)`，`set(v): <caret>` 实得 `UNKNOWN [16,16)`，`set(\n\tget: <caret>` 实得 `CALL_ARGUMENT [19,19)`。函数体对照、现有名字及真实调用保持通过。失败断言保留至 P8，不作为功能通过记录。
+
+P5 首审修订（A、D）：XML 显示 C11 首项和 `set(f(\n\tget:| return 1 ` 的断言失败后跳过余项；用 0.8.1 另测 `return 1 <caret>` 仍为 `CALL_ARGUMENT [44,44)`。改用 `assertAll` 使四个组合、两个恢复变体的各位置均实际执行；移除与参数化样例重复的两次调用。A 指出的 `set(v): ` 实测空体 `[15,15)`、`suite.body` 诊断 `[16,16)`，新增完整头、空体、宿主身份和严格入口断言。重跑 112 项：39 通过（含新增解析对照），73 个预期失败，错误/跳过均为零。
+
+P5 复审：A、D 均为 `APPROVE`，确认预期失败已完整采集。
+
+### P6 包内语法锚点通道
+
+- [x] P6.1–P6.4 `SyntaxAnchor` 只声明字节位置和 token 类型，`SyntaxAnchors` 按源序冻结，预留位置待闭合后封口，按具体事实类型排除冲突。包内 `parseWithAnchors` 复用同一次解析，`finally` 释放收集器，补全流各自读取。
+
+- [x] P6.5 两种测试事实同位置共存、冲突丢弃、冻结、独立游标、顺序复用、并发及诊断身份对照通过。锚点 11、属性 24、门面 12、续行 6、既有补全 1,084，共 1,137 项通过，无错误或跳过。真实访问器混排随 P7 接入。
+
+P6 首审（D 通过，A 要求修订）：用 `f(x)` 字节 1 的真实 `(` 和两条同类测试事实（分别声称 `COLON`、`PARENTHESIS_OPEN`）复现先过滤类型会错误采信后一条。这是防御性输入，不是正常解析会发出冲突事实。改为同位同类先排冲突、再验 token 类型，不影响同位另一类事实。`GdSyntaxAnchorTest` 12 项全过。
+
+P6 复审：A、D 均为 `APPROVE`。
+
+### P7 访问器事实采集
+
+- [x] P7.1–P7.4 真实参数 opener 先占位，按 `consumeCloser` 的匹配、替换、恢复、换行或物理 EOF 定界。完整缩进头进入 suite 前记录冒号。重复与混用（含同行列表）只记录首个参数表的拒收上界，不把体内调用当声明。
+
+- [x] P7 验收：访问器实锚点与独立测试事实同位混排，验证 EOF/换行/恢复/错闭合、R4a/R5a、同行与缩进拒收。锚点 26、属性 24、门面 12、续行 6、错误恢复 267、边界 33、范围 12、恢复基础 18，共 398 项全过。
+
+P7 首审（A 通过，D 要求修订）：深度保护专用非法样例 `"var p = " + "~".repeat(256) + ":\n\tset(v, w): pass"` 复现 `consumeCloser` 跳过多个 token 后，`MATCHED` 被误记在逗号 272 而非 `)` 的 275。`StructuralFrame` 标记本帧是否消费替代闭合符，采集改取结算后的 `previous` 或尚未消费的 `current`，不改恢复决策。补测匹配、错闭合、EOF、换行及子调用闭合，8 类 399 项全过。
+
+P7 复审：A、D 均为 `APPROVE`。
+
+### P8 补全流消费
+
+- [x] P8.1–P8.2 使用独立非调用括号角色，仅正常 SET 首槽开放参数名；配对与恢复分开处理，硬换行前同步截断仍活跃的子定界符。参数与非调用组 9 个方法、50 项全过，包括 C4、C9 的内部配对及范围断言。
+
+- [x] P8.3–P8.4 以真实冒号和关键字索引开启体入口，不改变分析器优先级。未闭 SET 的边界和后继 GET 的空槽各自断言；P5 全部目标转绿。补全组 1,233 项通过（访问器 121、原有 1,084、锚点 27、CRLF 1），失败、错误、跳过均为零。
+
+P8 首审修订：
+
+- A：`var p:\n\tset(v(<caret>))`、`set(v.<caret>)` 实得调用或成员，虽已识别声明参数，仍按普通名字回退。仅为形参声明处保留绑定角色，两例改为 `UNKNOWN`，体内 `v()`、`v.` 及 `set(v = f(<caret>))` 仍正确。
+- D：`var p:\n\toops[\n\tget:\n\t\t<caret>` 实得 `SUITE_START`；换成 `oops(`，`get: return 1 <caret>` 仍误报实参。主解析器已进入同级访问器，补全流仍继承已排空项的多行状态。在真实头锚点处截止遗留帧，换行后均为 `UNKNOWN`，同行及显式续行仍为 `SUITE_START`。复测 1,236 项通过。
+
+P8 第一次复审修订（A、D）：
+
+- `var p:\n\tset(match(<caret>))` 和 `set(PI.<caret>)` 仍误报调用和成员；`when`、`TAU`、`NAN`、`INF` 同样可作声明名。按解析器的标识符集合判定绑定。七类名字均检查声明、紧邻调用/点号和体内表达式。
+- `var p:\n\toops(a.\n\tge<caret>t: pass` 仍返回 `MEMBER_ACCESS`，`oops(var\n\tget: <caret>` 返回 `TYPE_POSITION`。再用 `oops(foo is`、`oops(var x:` 复现关键字自身继承类型状态。截断处登记硬边界，同时清除已扫描关键字的旧分类。前两例分别为 `IDENTIFIER`（无 receiver）和 `SUITE_START`，补全组 1,243 项全过。
+
+P8 第二次复审：A、D 均为 `APPROVE`，确认绑定名字与跨行恢复问题均已解决。
+
+### P9 验收与文档
+
+- [x] P9.1 `GdAccessorCompletionTest` 137 项全过。用相同预期逐一核对公开入口和同源锚点 + 空 AST，逐字符输入再回删 `set(` 至 `set(value): pass`；四组含 emoji、中文、CRLF、残头和错闭合的输入在每个完整码点处截断，检查范围、诊断、恢复归属与 AST 包络。C9 追加 `\n))` 时 SET、GET 均保留，额外 `parse.unexpected_closer` 在 `[45,46)`。
+
+- [x] P9.2 锚点组 31 项及原 oracle、receiver 门槛 2 项全过，未改原门槛。计数范围是锚点写入（含占位和封口）、冻结时的源序检查、按 token 查找时的事实访问，不是整个解析器的运行时间。实测 256、512、1,024、2,048 个连续属性，每个流的读取位置只向前移动，同位置可重复查询不同种类。四组在 2,048 个属性时的计数如下：
+
+| 输入 | 写入 | 冻结检查 | 读取 | 流条目 |
+|---|---:|---:|---:|---:|
+| 完整 SET、GET | 8,192 | 6,144 | 20,478 | 34,817 |
+| 残缺 SET 后接 GET | 6,144 | 4,096 | 14,334 | 26,625 |
+| 重复 SET 内调用未闭合 | 12,288 | 8,192 | 28,670 | 45,057 |
+| 正常 `get()`、`set(v)` 与成员调用混排 | 12,288 | 8,192 | 32,765 | 63,489 |
+
+每组 4 档均满足写入至多两次/事实、源序检查一次/事实、读取不超过两倍事实数加流条目数；混排组四档读取依次为 4,093、8,189、16,381、32,765。上述 16 个补全流的 oracle 扫描均为 0。
+
+- [x] P9.3 已按实测更新 `CompletionContext.Kind` 的 API 注释、`architecture-overview.md` §2 与 `godot-java-parser-implementation.md` §12，明确补全与候选生成、空 AST 与无锚点的区别。未改公开分类或五值迁移投影。
+
+- [x] P9.4 按 §9 串行执行三组并逐次核对 XML：锚点/属性/门面/续行 73 项，错误恢复/边界/范围/基础 330 项，补全/锚点/CRLF 1,253 项（原补全 1,084、访问器 137、锚点 31、CRLF 1）。扣除两组重复的锚点 31 项，共 11 类 1,625 项，失败、错误、跳过均为 0。
+
+- [x] P9.5 `:explorer-web:generateJavaScript` 实际执行成功，TeaVM 编译 444 个类、4,114 个方法。仅验证 Web 共用解析路径，不代表浏览器或编辑器生成了候选。IDE 检查和格式化曾超时，恢复后复查变更的 Java 文件未报错误。
+
+P9 首审修订：
+
+- A、D：恢复专例 `var p:\n\tset(v %灯.na<caret>`、`var p:\n\tset(v %Child.na<caret>` 的 receiver 实为 `[15,18)` 和 `[15,20)`，都少了 `%`。参数表在 `%` 前退出，但回扫把形参当成取模左操作数。回扫现在识别绑定角色；两例公开入口复测为 `[14,18)`、`[14,20)`，空 AST 路径也通过。`set(v): v % 灯.na<caret>` 的 receiver 仍仅为 `灯`。
+- A：冻结检查次数与事实数完全相等只是当前实测值，不是行为要求。压力测试约束线性上限；另测 `f(x)` 的字节 1、0 逆序事实不能交付。
+- D：C9 同行 `var p: int: get = g, set(<caret>): pass` 原仅检查锚点和分类，补测流中 24、25 双向配对、终点含 25，且参数与冒号均无槽。原 `f(x)` 在 0 的两个错误类型事实会先触发冲突，改用单个错误 `COLON` 来独立检验类型过滤，1 处仍覆盖同类冲突与异类共存。
+
+复测补全组 1,257 项（原补全 1,084、访问器 140、锚点 32、CRLF 1），含原性能门槛。与不受此次回扫修订影响的解析、恢复组按类去重后共 11 类 1,629 项，失败、错误、跳过均为 0。
+
+P9 复审：`review-expert-a`、`review-expert-d` 均为 `APPROVE`。修订后 TeaVM 再次实际编译成功（444 个类、4,114 个方法）。P5–P9 全部完成，无待确认的架构调整或未解决的阻塞项。

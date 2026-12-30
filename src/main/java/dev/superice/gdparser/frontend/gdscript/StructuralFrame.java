@@ -3,6 +3,8 @@ package dev.superice.gdparser.frontend.gdscript;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import java.util.Objects;
+
 /// Structural roles tracked on the parser's explicit delimiter and block stack.
 enum StructuralRole {
     CLASS_BODY,
@@ -59,6 +61,8 @@ final class StructuralFrame {
     boolean lexicalDamageBeforeListSeparator;
     boolean pendingSync;
     boolean settled;
+    /// A mismatched closer was consumed for this frame, not a child skipped during depth recovery.
+    boolean replacedCloser;
     /// Original rejection line for an unpaired frame left open by depth recovery, or zero.
     int depthPoisonLine;
     byte unclosedParamListCache = -1;
@@ -105,7 +109,6 @@ final class StructuralFrame {
             int startByte,
             int indentBaseline,
             boolean effectiveMultiline,
-            boolean ownsMultilineFrame,
             @NotNull String constructDescription
     ) {
         return new StructuralFrame(
@@ -115,7 +118,7 @@ final class StructuralFrame {
                 startByte,
                 indentBaseline,
                 effectiveMultiline,
-                ownsMultilineFrame,
+                false,
                 false,
                 constructDescription,
                 null,
@@ -156,5 +159,9 @@ final class StructuralFrame {
 
     boolean isBracketed() {
         return expectedCloser != null;
+    }
+
+    @NotNull GdTokenType requireExpectedCloser() {
+        return Objects.requireNonNull(expectedCloser);
     }
 }

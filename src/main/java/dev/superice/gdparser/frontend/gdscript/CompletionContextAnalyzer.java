@@ -31,7 +31,11 @@ final class CompletionContextAnalyzer {
     }
 
     static CompletionContext analyze(String source, SourceFile ast, long byteOffset) {
-        return new CompletionContextAnalyzer(new CompletionTokenStream(source), ast, byteOffset).analyze();
+        return analyze(source, ast, byteOffset, SyntaxAnchors.EMPTY);
+    }
+
+    static CompletionContext analyze(String source, SourceFile ast, long byteOffset, SyntaxAnchors anchors) {
+        return new CompletionContextAnalyzer(new CompletionTokenStream(source, anchors), ast, byteOffset).analyze();
     }
 
     CompletionContext analyze() {
@@ -302,6 +306,11 @@ final class CompletionContextAnalyzer {
         outer:
         while (canStepLeft(position, boundary)) {
             backwardScanSteps++;
+            // Recovery can start a %Node expression immediately after a setter binding.
+            // The binding is not the left operand of a modulo expression.
+            if (entries.get(position - 1).role() == CompletionTokenStream.Role.SETTER_NAME) {
+                return !invert;
+            }
             var previous = token(position - 1);
             if (CompletionTokenStream.isIdentifier(previous) || previous.type() == GdTokenType.LITERAL
                     || previous.type() == GdTokenType.SELF || previous.type() == GdTokenType.SUPER) {

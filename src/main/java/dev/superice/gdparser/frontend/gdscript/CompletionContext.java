@@ -9,10 +9,10 @@ import java.util.Objects;
 /// At a name/punctuation boundary the name ending at the cursor wins. String and comment
 /// interiors suppress completion; a cursor before their first byte remains in code context.
 ///
-/// @param kind the cursor's syntactic context
+/// @param kind             the cursor's syntactic context
 /// @param replaceableRange the entire name under the cursor, including any suffix after it;
 /// an empty slot uses a zero-width range
-/// @param receiverRange the source fragment to the left of the member-access dot, present
+/// @param receiverRange    the source fragment to the left of the member-access dot, present
 /// exactly when kind is `MEMBER_ACCESS`
 public record CompletionContext(Kind kind, Range replaceableRange, @Nullable Range receiverRange) {
 
@@ -37,9 +37,11 @@ public record CompletionContext(Kind kind, Range replaceableRange, @Nullable Ran
         TYPE_POSITION,
         /// An argument position inside a call expression.
         CALL_ARGUMENT,
-        /// A new parameter name in a function or signal signature.
+        /// A new parameter name in a function or signal signature, or the single name after
+        /// a property setter's opening `(`. A getter has no parameter slot.
         PARAMETER_NAME,
-        /// The empty body on the same logical line as a function or lambda header.
+        /// The unfilled slot after a function, lambda or complete block accessor header's
+        /// colon, on the same logical line. A later indented body does not close this slot.
         SUITE_START,
         /// The `in` keyword expected immediately after an infix `not`.
         EXPECTED_KEYWORD,

@@ -259,6 +259,7 @@ parser 的优先级顺序以 vendored Godot 的 `PREC_*` 为准，结合 §5.5 �
 ## 12. 纯 Java 补全上下文合同
 
 - 入口：`GdScriptParserFacade.parseCompletionContext(String source, long byteOffset)`，每次创建独立 parser 与 token 视图，可并发共享 facade，不依赖原生库。
+- 补全在同一次容错解析中取得 AST 与按源序冻结的包内语法锚点。token 视图按 UTF-8 起始字节和 token 类型读取，不要求两次扫描的布局序号一致。即使 AST 未发布访问器，已分派的参数表仍有语法依据。普通解析和严格解析不收集锚点；无锚点的内部 token 路径不按 `get`、`set` 字面拼写推断访问器。
 - DTO：`frontend.gdscript.CompletionContext(kind, replaceableRange, receiverRange)`；kind 为 `MEMBER_ACCESS` / `IDENTIFIER` / `TYPE_POSITION` / `CALL_ARGUMENT` / `PARAMETER_NAME` / `SUITE_START` / `EXPECTED_KEYWORD` / `UNKNOWN`。仅成员访问携带 receiver；范围使用 UTF-8 字节偏移、零基行与字节列，光标限制在物理源范围内。
 - 替换范围覆盖光标下完整名字，而非仅已输入前缀；缺名成员的零宽范围锚定点号末端，空槽锚定光标。receiver 覆盖点号左侧 primary/postfix 片段，包括分组括号、调用、下标与 get-node 路径；AST 存活时用链结构确定起点。
 - 共享边界优先左侧名字：`node|.pa` 为 IDENTIFIER(`node`)，`a.b|.c` 补全 `b`，`Outer|.Inner` 补全类型名 `Outer`。字符串/注释起点之前仍在代码侧，`target(|"s")` 为 CALL_ARGUMENT；进入引号或字符串前缀后为 UNKNOWN，未闭合字符串末端仍 UNKNOWN。
@@ -271,6 +272,8 @@ parser 的优先级顺序以 vendored Godot 的 `PREC_*` 为准，结合 §5.5 �
 - INDENTED 函数帧局部维护 match 模式头；模式逗号不退出 lambda，分支 body 尾逗号仍可恢复外层调用。硬换行或类型状态失效时清理连续非 multiline 类型帧，再处理 RETURN_TYPE 与当前 token，不清理签名内合法继承 multiline 的类型容器。
 - 未闭类型在硬换行之后，只对紧邻、比类型声明逻辑行缩进更深且整行可信的类型片段补全。独立声明或语句、祖先分隔符以及不足缩进的光标均不触发；这不延长类型 multiline 或放宽严格解析。
 - 字典值和声明/形参的推断初始值空槽返回 `IDENTIFIER`；合法签名的首个及后续参数名槽返回 `PARAMETER_NAME`，同逻辑行的函数体空槽返回 `SUITE_START`，中缀 `not` 的空槽返回 `EXPECTED_KEYWORD`（预期 `in`）。只在没有名字时检查这些槽，优先于调用实参回退。非法换行签名不提供空参数名分类。
+- 缩进属性的块式 SET 只在 `set(` 后的唯一空形参位提供 `PARAMETER_NAME`，包括右括号前、硬换行前和物理 EOF。已有名字返回 `IDENTIFIER`，不提供第二形参、类型或初值槽。GET 没有形参。完整的 `get:`、`get():`、`set(v):` 后，同逻辑行尚未填入语句的位置为 `SUITE_START`，下方已有缩进体也一样。反斜杠显式续行保留空槽，硬换行或词法错误截断空槽。
+- 访问器参数括号仅继承布局，不是调用或表达式结果。重复或混写而被拒的块式头也不作为调用，不开形参或体入口槽。错闭合不配对；未消费的恢复 token 不属于参数表。到达恢复边界时同时截断尚未闭合的子调用，不把实参槽传给兄弟访问器。体内 `obj.set(|)` 等真实调用仍返回 `CALL_ARGUMENT`。
 - 与解析器共享惰性括号扫描器。最近同类祖先优先配对，遇异类替换或祖先截断只记录有效终点，不将错闭合当作 primary。未闭帧在硬结构边界停止，不泄漏布局或实参槽；`[1)\n\ta.\n\tb|` 为 `IDENTIFIER`，`(a.\n\tb|)` 仍为 `MEMBER_ACCESS`。
 - EOF 无最终换行的 `target(`、`target(1,`、`target(1` 均为 `CALL_ARGUMENT`。
 - 从旧五分类入口升级的调用方参见 [0.8.0 迁移指南](architecture-overview.md#4-migrating-to-080)。候选生成不属于 gdparser。

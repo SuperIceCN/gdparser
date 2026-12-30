@@ -1,5 +1,6 @@
 package dev.superice.gdparser.frontend.gdscript;
 
+import dev.superice.gdparser.frontend.ast.PropertyAccessor;
 import dev.superice.gdparser.frontend.gdscript.CompletionContext.Kind;
 import org.jetbrains.annotations.Nullable;
 
@@ -10,12 +11,12 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
-/// A recovery-independent token view. Layout remains a boundary unless the enclosing
+/// A token view augmented with optional parser facts. Layout remains a boundary unless the enclosing
 /// expression enables multiline mode; function bodies temporarily disable that mode.
 final class CompletionTokenStream {
 
     enum Role {
-        OTHER, GROUP, CALL, SUBSCRIPT, CONTAINER, DICTIONARY, ENUM, TYPE, SIGNATURE
+        OTHER, GROUP, CALL, SUBSCRIPT, CONTAINER, DICTIONARY, ENUM, TYPE, SIGNATURE, ACCESSOR, SETTER_NAME
     }
 
     record Entry(GdToken token, boolean typePosition, TypeOrigin typeOrigin, Role role,
@@ -24,6 +25,9 @@ final class CompletionTokenStream {
 
     /// The owning construct and trigger token are entry indices; the exit is a UTF-8 byte.
     record CursorGapSlot(int owner, int entry, Kind kind, int exitEnd) {
+    }
+
+    private record AccessorScope(int frameIndex, AccessorParameters parameters) {
     }
 
     private enum Body {
@@ -109,6 +113,8 @@ final class CompletionTokenStream {
     private final List<GdComment> comments;
     private final List<GdToken> incompleteStrings = new ArrayList<>();
     private final SourceTextIndex index;
+    private @Nullable AccessorScope accessorScope;
+    private final SyntaxAnchors.Cursor anchorCursor;
     private final BracketBalanceOracle bracketOracle;
     private final String source;
     private final int[] lineIndents;
@@ -127,6 +133,11 @@ final class CompletionTokenStream {
     private int inferredColonOwner = -1;
 
     CompletionTokenStream(String source) {
+        this(source, SyntaxAnchors.EMPTY);
+    }
+
+    CompletionTokenStream(String source, SyntaxAnchors anchors) {
+        anchorCursor = anchors.cursor();
         this.source = source;
         var tokenizer = GdTokenizer.managed(source);
         index = tokenizer.sourceTextIndex();
@@ -230,6 +241,11 @@ final class CompletionTokenStream {
         return bracketOracle.scanCount();
     }
 
+    /// Fact visits, including the lookahead that stops each token's lookup.
+    long anchorScanSteps() {
+        return anchorCursor.scanSteps();
+    }
+
     @Nullable CursorGapSlot cursorGap(int position, int offset) {
         var gap = position < 0 ? null : cursorGaps.get(position);
         if (gap == null || offset > gap.exitEnd()
@@ -241,8 +257,53 @@ final class CompletionTokenStream {
         return gap;
     }
 
+    /// Accessor parameter lists cannot nest. A rejected list may still contain unfinished calls,
+    /// so enforce its limit before a child's multiline mode can swallow the boundary.
+    private void endAccessorBefore(GdToken token) {
+        var scope = accessorScope;
+        if (scope == null || token.startByte() < scope.parameters().endByte()) {
+            return;
+        }
+        var params = scope.parameters();
+        if (token.startByte() == params.endByte() && isClose(token.type())
+                && params.end() != AccessorParameters.End.RECOVERY) {
+            // Normal closing handles exact partners, replacements and skipped child frames.
+            return;
+        }
+        truncateFrames(scope.frameIndex(), params.endByte(), params.end() == AccessorParameters.End.RECOVERY);
+    }
+
+    private void truncateFrames(int first, int endByte, boolean exclusive) {
+        for (var i = first; i < frames.size(); i++) {
+            var frame = frames.get(i);
+            if (!frame.isFunction()) {
+                effectiveRecoveryEnds.set(frame.opener, endByte);
+                if (exclusive) {
+                    exclusiveRecoveryEnds.set(frame.opener);
+                }
+            }
+        }
+        removeFramesFrom(first);
+        typeState = TypeState.NONE;
+        inferredColonOwner = -1;
+    }
+
+    /// The parser resumed at a member, but a discarded sibling may have suppressed its newline.
+    /// The opener or colon confirms the boundary only after the keyword was scanned, so also
+    /// discard any type or path classification inherited by that keyword.
+    private void resumeAtAccessor(int keywordByte) {
+        truncateFrames(0, keywordByte, true);
+        suppressedNewline = null;
+        recordHardStop(keywordByte);
+        if (!entries.isEmpty() && entries.getLast().token().startByte() == keywordByte) {
+            var keyword = entries.getLast().token();
+            entries.set(entries.size() - 1, new Entry(keyword, false, TypeOrigin.NONE, Role.OTHER, false, false));
+        }
+    }
+
     private void accept(GdToken token, int logicalStartLine) {
         var type = token.type();
+        endAccessorBefore(token);
         if (isLayout(type)) {
             // EOF's synthetic layout must not separate a prefix from the cursor at EOF.
             if (token.startByte() != token.endByte() && !multiline()) {
@@ -260,7 +321,7 @@ final class CompletionTokenStream {
                         return;
                     }
                 }
-                add(token, false, Role.OTHER);
+                add(token, false, TypeOrigin.NONE, Role.OTHER, false, false);
                 typeState = TypeState.NONE;
                 if (type == GdTokenType.NEWLINE) {
                     logicalLineStart = true;
@@ -271,8 +332,7 @@ final class CompletionTokenStream {
                             // Retain this boundary before restoring the enclosing multiline mode.
                             case INLINE, RETURN_TYPE -> removeFramesFrom(frames.size() - 1);
                             case INDENTED -> {
-                                if (!function.matches.isEmpty()
-                                        && function.matches.getLast().phase == MatchPhase.HEADER) {
+                                if (isMatchHeader(function)) {
                                     function.matches.getLast().phase = MatchPhase.BODY;
                                 }
                             }
@@ -285,6 +345,11 @@ final class CompletionTokenStream {
                 suppressedNewline = token;
             }
             return;
+        }
+        var parameters = type == GdTokenType.PARENTHESIS_OPEN ? anchorCursor.find(token, AccessorParameters.class) : null;
+        var body = type == GdTokenType.COLON ? anchorCursor.find(token, AccessorBodyColon.class) : null;
+        if (!frames.isEmpty() && (parameters != null || body != null)) {
+            resumeAtAccessor(parameters != null ? parameters.keywordByte() : body.keywordByte());
         }
         var atEof = type == GdTokenType.EOF;
         var continuation = !atEof && token.startLine() > logicalStartLine;
@@ -307,15 +372,17 @@ final class CompletionTokenStream {
         var beforePrevious = previousToken(1);
         var function = topFunction();
         var enclosing = frames.isEmpty() ? null : frames.getLast();
-        var functionSignature = type == GdTokenType.PARENTHESIS_OPEN
+        var functionSignature = type == GdTokenType.PARENTHESIS_OPEN && parameters == null
                 && function != null && isPendingSignature(function);
-        var signalSignature = type == GdTokenType.PARENTHESIS_OPEN && !functionSignature
+        var signalSignature = type == GdTokenType.PARENTHESIS_OPEN && parameters == null && !functionSignature
                 && previous != null && isIdentifier(previous)
                 && beforePrevious != null && beforePrevious.type() == GdTokenType.SIGNAL
-                && !isPathName(previousToken(2));
+                && isOutsidePath(previousToken(2));
         var signature = functionSignature || signalSignature;
         var parameterStart = enclosing != null && enclosing.role == Role.SIGNATURE
                 && isParameterStart(enclosing, previousPosition);
+        var setterName = isIdentifier(token) && enclosing != null && enclosing.role == Role.ACCESSOR
+                && enclosing.opener == previousPosition && cursorGaps.get(enclosing.opener) != null;
         var typeColonOwner = type == GdTokenType.COLON ? typeColonOwner(enclosing) : -1;
 
         typeState = nextTypeState(token);
@@ -323,7 +390,7 @@ final class CompletionTokenStream {
             typeState = TypeState.START;
             typeOrigin = TypeOrigin.DECLARATION;
         } else if ((type == GdTokenType.AS || type == GdTokenType.IS
-                || type == GdTokenType.EXTENDS) && !isPathName(previous)) {
+                || type == GdTokenType.EXTENDS) && isOutsidePath(previous)) {
             typeState = switch (type) {
                 case IS -> TypeState.START_AFTER_IS;
                 case EXTENDS -> TypeState.EXTENDS_START;
@@ -336,11 +403,11 @@ final class CompletionTokenStream {
         }
 
         var inType = typeState != TypeState.NONE && typeState != TypeState.EXTENDS_PATH;
-        var role = switch (type) {
-            case PARENTHESIS_OPEN -> signature ? Role.SIGNATURE
-                    : isCalleeEnd(previousPosition) ? Role.CALL : Role.GROUP;
+        var role = setterName ? Role.SETTER_NAME : switch (type) {
+            case PARENTHESIS_OPEN -> parameters != null ? Role.ACCESSOR
+                                     : signature ? Role.SIGNATURE : isCalleeEnd(previousPosition) ? Role.CALL : Role.GROUP;
             case BRACKET_OPEN -> inType ? Role.TYPE
-                    : isPrimaryEnd(previousPosition) ? Role.SUBSCRIPT : Role.CONTAINER;
+                                 : isPrimaryEnd(previousPosition) ? Role.SUBSCRIPT : Role.CONTAINER;
             case BRACE_OPEN -> isEnumBody(previous, beforePrevious) ? Role.ENUM : Role.DICTIONARY;
             default -> Role.OTHER;
         };
@@ -348,7 +415,7 @@ final class CompletionTokenStream {
                 && isNodePathName(previousPosition);
         var operandName = isNodeName(token) && (pathName
                 || previous != null && previous.type() == GdTokenType.PERIOD && isExpressionOperand(position - 2)
-                || isIdentifier(token) && !isBindingName(previous, parameterStart)
+                || isIdentifier(token) && !isBindingName(previous, parameterStart || setterName)
                 && !(type == GdTokenType.MATCH && isStatementEntry(atLineStart, previousPosition, enclosing))
                 && !(type == GdTokenType.WHEN && !atLineStart && followsMatchPattern(previousPosition)));
         add(token, inType, typeState == TypeState.NONE ? TypeOrigin.NONE : typeOrigin, role, operandName, pathName);
@@ -370,7 +437,7 @@ final class CompletionTokenStream {
                 && (type == GdTokenType.COMMA || type == GdTokenType.PERIOD_PERIOD_PERIOD
                 && parameterStart && !enclosing.signalSignature)) {
             openGap(enclosing.opener, position, Kind.PARAMETER_NAME);
-        } else if (type == GdTokenType.NOT && !inType && !isPathName(previous)
+        } else if (type == GdTokenType.NOT && !inType && isOutsidePath(previous)
                 && isExpressionOperand(previousPosition)) {
             openGap(previousPosition, position, Kind.EXPECTED_KEYWORD);
         }
@@ -383,7 +450,7 @@ final class CompletionTokenStream {
             }
         }
 
-        if (type == GdTokenType.FUNC && !isPathName(previous)) {
+        if (type == GdTokenType.FUNC && isOutsidePath(previous)) {
             var frame = new Frame(position, Role.OTHER, false, effectiveIndent, enclosingDelimiter());
             frame.enclosingMultiline = multiline();
             frames.add(frame);
@@ -393,7 +460,12 @@ final class CompletionTokenStream {
                     : previous != null && (previous.endLine() == token.startLine() || continuation));
             var typeCommaAvailable = role == Role.TYPE && previous != null && "Dictionary".equals(previous.source());
             pushDelimiterFrame(position, type, role, validSignature, signalSignature, typeCommaAvailable);
-            if (signature && validSignature) {
+            if (parameters != null) {
+                accessorScope = new AccessorScope(frames.size() - 1, parameters);
+                if (parameters.kind() == PropertyAccessor.Kind.SET && parameters.end() != AccessorParameters.End.REJECTED_LIMIT) {
+                    openGap(position, position, Kind.PARAMETER_NAME);
+                }
+            } else if (signature && validSignature) {
                 openGap(position, position, Kind.PARAMETER_NAME);
             }
             if (role != Role.TYPE) {
@@ -403,7 +475,9 @@ final class CompletionTokenStream {
             close(position);
         } else if (type == GdTokenType.COLON) {
             function = topFunction();
-            if (function != null && function.body == Body.RETURN_TYPE) {
+            if (body != null) {
+                openAccessorBody(body, position);
+            } else if (function != null && function.body == Body.RETURN_TYPE) {
                 if (function.validSignature) {
                     openGap(function.opener, position, Kind.SUITE_START);
                 }
@@ -414,10 +488,21 @@ final class CompletionTokenStream {
         }
     }
 
+    private void openAccessorBody(AccessorBodyColon body, int colon) {
+        // At the colon the parameter list is already closed, so it cannot own the body gap.
+        var owner = colon - 1;
+        if (owner >= 0 && entries.get(owner).token().type() == GdTokenType.PARENTHESIS_CLOSE) {
+            owner = partner(owner) - 1;
+        }
+        if (owner >= 0 && entries.get(owner).token().startByte() == body.keywordByte()) {
+            openGap(owner, colon, Kind.SUITE_START);
+        }
+    }
+
     private boolean isEnumBody(@Nullable GdToken previous, @Nullable GdToken beforePrevious) {
-        return previous != null && (previous.type() == GdTokenType.ENUM && !isPathName(beforePrevious)
+        return previous != null && (previous.type() == GdTokenType.ENUM && isOutsidePath(beforePrevious)
                 || isIdentifier(previous) && beforePrevious != null && beforePrevious.type() == GdTokenType.ENUM
-                && !isPathName(previousToken(2)));
+                && isOutsidePath(previousToken(2)));
     }
 
     private boolean isStatementEntry(boolean atLineStart, int previous, @Nullable Frame enclosing) {
@@ -625,8 +710,7 @@ final class CompletionTokenStream {
     private List<TypeFragmentFrame> typeFragmentFrames(TypeContinuationAnchor anchor) {
         var inherited = new ArrayList<Frame>();
         for (var frame = anchor.typeFrame(); frame != anchor.enclosingDelimiter(); frame = frame.enclosingDelimiter) {
-            frame = Objects.requireNonNull(frame);
-            inherited.add(frame);
+            inherited.add(Objects.requireNonNull(frame));
         }
         var enclosingCommaOwner = anchor.enclosingCommaOwner();
         var result = new ArrayList<TypeFragmentFrame>(inherited.size());
@@ -768,6 +852,12 @@ final class CompletionTokenStream {
         }
     }
 
+    private void recordHardStop(int stop) {
+        if (hardStops.isEmpty() || hardStops.getLast() < stop) {
+            hardStops.add(stop);
+        }
+    }
+
     /// A live delimiter can leave at a structural statement or a suite dedent without claiming it.
     private void discardDelimitersBefore(GdToken token, int hardLineStart, int lineIndent) {
         while (!frames.isEmpty() && !frames.getLast().isFunction()) {
@@ -786,9 +876,7 @@ final class CompletionTokenStream {
                 break;
             }
             var stop = index.lineStartByte(hardLineStart - 1);
-            if (hardStops.isEmpty() || hardStops.getLast() != stop) {
-                hardStops.add(stop);
-            }
+            recordHardStop(stop);
             effectiveRecoveryEnds.set(frame.opener, stop);
             exclusiveRecoveryEnds.set(frame.opener);
             removeFramesFrom(frames.size() - 1);
@@ -812,7 +900,7 @@ final class CompletionTokenStream {
         if (before != null && switch (before.type()) {
             case VAR, CONST, FOR -> true;
             default -> false;
-        } && !isPathName(previousToken(2))) {
+        } && isOutsidePath(previousToken(2))) {
             return entries.size() - 2;
         }
         return enclosing != null && enclosing.role == Role.SIGNATURE
@@ -887,7 +975,7 @@ final class CompletionTokenStream {
         }
         var entry = entries.get(opener);
         return switch (entry.role()) {
-            case SIGNATURE, ENUM -> false;
+            case SIGNATURE, ACCESSOR, ENUM -> false;
             case TYPE -> entry.typeOrigin() == TypeOrigin.EXPRESSION;
             default -> true;
         };
@@ -1036,7 +1124,8 @@ final class CompletionTokenStream {
     private void pushDelimiterFrame(int position, GdTokenType type, Role role, boolean validSignature,
                                     boolean signalSignature, boolean typeCommaAvailable) {
         var frameIndex = frames.size();
-        var frame = new Frame(position, role, role != Role.TYPE || multiline(), 0, enclosingDelimiter());
+        var inheritsLayout = role == Role.TYPE || role == Role.ACCESSOR;
+        var frame = new Frame(position, role, !inheritsLayout || multiline(), 0, enclosingDelimiter());
         frame.validSignature = validSignature;
         frame.signalSignature = signalSignature;
         frame.suiteBaseline = effectiveIndent;
@@ -1062,6 +1151,9 @@ final class CompletionTokenStream {
     /// Reverse unwinding also restores the outermost saved baseline and keeps per-kind opener
     /// frame indices synchronized with `frames`.
     private void removeFramesFrom(int first) {
+        if (accessorScope != null && first <= accessorScope.frameIndex()) {
+            accessorScope = null;
+        }
         for (var i = frames.size() - 1; i >= first; i--) {
             var frame = frames.removeLast();
             if (frame.isFunction()) {
@@ -1074,10 +1166,6 @@ final class CompletionTokenStream {
                 }
             }
         }
-    }
-
-    private void add(GdToken token, boolean typePosition, Role role) {
-        add(token, typePosition, TypeOrigin.NONE, role, false, false);
     }
 
     private void add(GdToken token, boolean typePosition, TypeOrigin typeOrigin, Role role,
@@ -1126,8 +1214,13 @@ final class CompletionTokenStream {
         return position >= 0 && (hardStops.isEmpty() || hardStops.getLast() < entries.get(position).token().endByte());
     }
 
+    private boolean hasPrimaryPartner(int position) {
+        var opener = partner(position);
+        return opener >= 0 && entries.get(opener).role() != Role.ACCESSOR;
+    }
+
     private boolean isCalleeEnd(int position) {
-        if (position < 0) {
+        if (position < 0 || entries.get(position).role() == Role.SETTER_NAME) {
             return false;
         }
         var token = entries.get(position).token();
@@ -1135,7 +1228,7 @@ final class CompletionTokenStream {
             return isNodeName(token);
         }
         return isIdentifier(token) || switch (token.type()) {
-            case PARENTHESIS_CLOSE, BRACKET_CLOSE -> partners.get(position) >= 0;
+            case PARENTHESIS_CLOSE, BRACKET_CLOSE -> hasPrimaryPartner(position);
             case PERIOD, SUPER, PRELOAD -> true;
             default -> false;
         };
@@ -1158,21 +1251,21 @@ final class CompletionTokenStream {
         };
     }
 
-    private static boolean isPathName(@Nullable GdToken previous) {
-        return previous != null && switch (previous.type()) {
-            case PERIOD, SLASH, DOLLAR, PERCENT -> true;
-            default -> false;
+    private static boolean isOutsidePath(@Nullable GdToken previous) {
+        return previous == null || switch (previous.type()) {
+            case PERIOD, SLASH, DOLLAR, PERCENT -> false;
+            default -> true;
         };
     }
 
     boolean isPrimaryEnd(int position) {
-        if (position < 0 || position >= entries.size()) {
+        if (position < 0 || position >= entries.size() || entries.get(position).role() == Role.SETTER_NAME) {
             return false;
         }
         var token = entries.get(position).token();
         return isNodeName(token) || switch (token.type()) {
             case LITERAL -> true;
-            case PARENTHESIS_CLOSE, BRACKET_CLOSE, BRACE_CLOSE -> partners.get(position) >= 0;
+            case PARENTHESIS_CLOSE, BRACKET_CLOSE, BRACE_CLOSE -> hasPrimaryPartner(position);
             default -> false;
         };
     }

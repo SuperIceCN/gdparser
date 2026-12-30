@@ -147,6 +147,7 @@ public final class GdScriptParser {
         }
     }
 
+    private SyntaxAnchors.@Nullable Builder anchorBuilder;
     private GdTokenizer tokenizer = GdTokenizer.managed("");
     private byte[] sourceBytes = new byte[0];
     private SourceTextIndex index;
@@ -292,6 +293,21 @@ public final class GdScriptParser {
     private long separatedListSteps;
 
     public GdScriptParser() {
+    }
+
+    record AnchoredParse(AstMappingResult result, SyntaxAnchors anchors) {
+    }
+
+    /// Ordinary parses need only the tree and diagnostics. Never retain collection state across calls.
+    AnchoredParse parseWithAnchors(String source) {
+        var builder = new SyntaxAnchors.Builder();
+        anchorBuilder = builder;
+        try {
+            var result = parse(source);
+            return new AnchoredParse(result, builder.freeze());
+        } finally {
+            anchorBuilder = null;
+        }
     }
 
     /// Parses the given source. Every call fully reinitializes the parser state, so an instance
@@ -475,11 +491,11 @@ public final class GdScriptParser {
         var crossedHardNewline = tokenizer.hardNewlineCount() != hardNewlinesAtStart;
         var explicitContinuation = tokenizer.isLineContinuation()
                 || (latestErrorLineContinued
-                        && token.type() != GdTokenType.NEWLINE
-                        && token.type() != GdTokenType.INDENT
-                        && token.type() != GdTokenType.DEDENT
-                        && token.type() != GdTokenType.EOF
-                        && token.startLine() == previousErrorEndLine);
+                && token.type() != GdTokenType.NEWLINE
+                && token.type() != GdTokenType.INDENT
+                && token.type() != GdTokenType.DEDENT
+                && token.type() != GdTokenType.EOF
+                && token.startLine() == previousErrorEndLine);
         var followedContinuation = !crossedHardNewline && explicitContinuation;
         return new QueuedToken(token, followedContinuation, explicitContinuation,
                 tokenizer.tokenLogicalStartLine(), sameLineBatch, postNewlineBatch);
@@ -576,8 +592,8 @@ public final class GdScriptParser {
     private boolean hasLexicalDamageOnAdvance(boolean filterMultilinePostNewline) {
         return hasUnsettledLexicalBatch(currentPrecedingErrors)
                 || (hasUnsettledLexicalBatch(currentPostNewlineErrors)
-                        && (!filterMultilinePostNewline || !currentEffectiveMultiline()
-                                || isLayoutOrEmptyPrevious() || inScopePostNewlineAdvanceErrorMask() != null));
+                && (!filterMultilinePostNewline || !currentEffectiveMultiline()
+                || isLayoutOrEmptyPrevious() || inScopePostNewlineAdvanceErrorMask() != null));
     }
 
     private void flushOutOfScopeDedentedErrors(int baselineIndent) {
@@ -634,7 +650,7 @@ public final class GdScriptParser {
             return Integer.MAX_VALUE;
         }
         if (requireNonExpressionStatementStarter
-                && (!isPotentialOracleStopStarter(current.type()) || isExpressionStarter())) {
+                && (cannotStartOracleStop(current.type()) || isExpressionStarter())) {
             return Integer.MAX_VALUE;
         }
         if (!isLineStartOrPrecededOnlyByStagedErrors(current)) {
@@ -662,14 +678,7 @@ public final class GdScriptParser {
     /// consumes a resumed valid token inside an unclosed multiline delimiter, so a dedented line
     /// does not drop a later indented line's errors before `effectiveRecoveryEnd()`.
     private boolean @Nullable [] inScopePostNewlineAdvanceErrorMask() {
-        return inScopePostNewlineErrorMask(false, false);
-    }
-
-    private boolean @Nullable [] inScopePostNewlineErrorMask(
-            boolean stopOnOutOfScope,
-            boolean requireIndentScopeWhenMatched
-    ) {
-        return inScopePostNewlineErrorMask(stopOnOutOfScope, requireIndentScopeWhenMatched, Integer.MAX_VALUE);
+        return inScopePostNewlineErrorMask(false, false, Integer.MAX_VALUE);
     }
 
     private boolean @Nullable [] inScopePostNewlineErrorMask(
@@ -1054,7 +1063,7 @@ public final class GdScriptParser {
     private boolean isAtAncestorOwnedCloser() {
         return isCloserToken(current.type())
                 && (hasMatchingAncestorCloser(current.type())
-                        || canDeferReplacementCloserToEnclosingDelimiter());
+                || canDeferReplacementCloserToEnclosingDelimiter());
     }
 
     private boolean isVirtualLambdaBoundary() {
@@ -1150,9 +1159,10 @@ public final class GdScriptParser {
             return count > 0;
         }
 
-        boolean hasVerifiedCloserAfter(int separatorByte) {
+        /// A later verified closer shields the separator from the enclosing list.
+        boolean isSeparatorExposed(int separatorByte) {
             if (stack.isEmpty()) {
-                return false;
+                return true;
             }
             while (resolvedPrefix < stack.size()) {
                 var entry = stack.get(resolvedPrefix);
@@ -1173,7 +1183,7 @@ public final class GdScriptParser {
                 entry.maxVerifiedCloserByte = Math.max(prevMax, verifiedCloserByte);
                 resolvedPrefix++;
             }
-            return stack.getLast().maxVerifiedCloserByte > separatorByte;
+            return stack.getLast().maxVerifiedCloserByte <= separatorByte;
         }
 
         @Nullable LocalDelimiterEntry consume(@NotNull GdToken token) {
@@ -1501,11 +1511,11 @@ public final class GdScriptParser {
         return result;
     }
 
-    private static boolean isPotentialOracleStopStarter(GdTokenType type) {
+    private static boolean cannotStartOracleStop(GdTokenType type) {
         return switch (type) {
             case CLASS, CLASS_NAME, EXTENDS, ENUM, VAR, CONST, SIGNAL, STATIC, FUNC, ANNOTATION,
-                 RETURN, PASS, BREAK, CONTINUE, BREAKPOINT, WHILE, FOR, MATCH, ASSERT, IF -> true;
-            default -> false;
+                 RETURN, PASS, BREAK, CONTINUE, BREAKPOINT, WHILE, FOR, MATCH, ASSERT, IF -> false;
+            default -> true;
         };
     }
 
@@ -1531,7 +1541,7 @@ public final class GdScriptParser {
                 && current.startLine() > previous.endLine()
                 && isLineStartOrPrecededOnlyByStagedErrors(current)
                 && lineIndentOf(current.startByte()) < suiteBaseline;
-        if (!potentialDedentEscape && !isPotentialOracleStopStarter(current.type())) {
+        if (!potentialDedentEscape && cannotStartOracleStop(current.type())) {
             return false;
         }
         var fact = bracketOracle().factFor(activeFrame.openerStartByte);
@@ -1713,9 +1723,9 @@ public final class GdScriptParser {
                         && top.pairedCloserByte >= 0
                         && top.pairedCloserIndent < top.openerIndent
                         && ((current.startByte() < top.pairedCloserByte
-                                        && top.pairedCloserLine == current.startLine())
-                                || (suiteIndentBaseline > 0
-                                        && top.pairedCloserIndent < suiteIndentBaseline));
+                        && top.pairedCloserLine == current.startLine())
+                        || (suiteIndentBaseline > 0
+                        && top.pairedCloserIndent < suiteIndentBaseline));
                 if (!canSettlePairedGrouping) {
                     break;
                 }
@@ -1905,7 +1915,7 @@ public final class GdScriptParser {
                         continue;
                     }
                     var tcp = utf8CodePointAt(tail);
-                    if (!isValidNonErrorStartCodePoint(tcp)) {
+                    if (isInvalidTokenStart(tcp)) {
                         tail += utf8ByteLengthAt(tail);
                         continue;
                     }
@@ -2012,7 +2022,7 @@ public final class GdScriptParser {
                 lastNonWsByte = sourceBytes[pos - 1] & 0xFF;
                 continue;
             }
-            if (!isValidNonErrorStartCodePoint(cp)) {
+            if (isInvalidTokenStart(cp)) {
                 pos += cpBytes;
                 continue;
             }
@@ -2291,7 +2301,7 @@ public final class GdScriptParser {
                     lastNonWsByte = 'a';
                     continue;
                 }
-                if (!isValidNonErrorStartCodePoint(cp)) {
+                if (isInvalidTokenStart(cp)) {
                     pos += cpBytes;
                     continue;
                 }
@@ -2391,7 +2401,7 @@ public final class GdScriptParser {
                 continue;
             }
             var cp = utf8CodePointAt(pos);
-            if (!isValidNonErrorStartCodePoint(cp)) {
+            if (isInvalidTokenStart(cp)) {
                 pos += utf8ByteLengthAt(pos);
                 continue;
             }
@@ -2577,7 +2587,7 @@ public final class GdScriptParser {
                 continue;
             }
             var cp = utf8CodePointAt(p);
-            if (!isValidNonErrorStartCodePoint(cp)) {
+            if (isInvalidTokenStart(cp)) {
                 p += utf8ByteLengthAt(p);
                 continue;
             }
@@ -2745,18 +2755,15 @@ public final class GdScriptParser {
         return 1;
     }
 
-    private static boolean isValidNonErrorStartCodePoint(int cp) {
-        if (cp >= '0' && cp <= '9') {
-            return true;
-        }
-        if (GdTokenizer.isUnicodeIdentifierStart(cp)) {
-            return true;
+    private static boolean isInvalidTokenStart(int cp) {
+        if (cp >= '0' && cp <= '9' || GdTokenizer.isUnicodeIdentifierStart(cp)) {
+            return false;
         }
         return switch (cp) {
             case '"', '\'', '@', '~', ',', ':', ';', '$', '?', '`',
                  '(', '[', '{', ')', ']', '}',
-                 '!', '.', '+', '-', '*', '/', '%', '^', '&', '|', '=', '<', '>' -> true;
-            default -> false;
+                 '!', '.', '+', '-', '*', '/', '%', '^', '&', '|', '=', '<', '>' -> false;
+            default -> true;
         };
     }
 
@@ -2839,11 +2846,10 @@ public final class GdScriptParser {
             if (!frame.isBracketed()) {
                 break;
             }
-            Objects.requireNonNull(frame.expectedCloser);
             poisonedBracketOpenerLookups++;
             var entry = new PoisonedBracketFrame(frame, oracle.factFor(frame.openerStartByte));
             chain.addLast(entry);
-            chainCloserCounts[closerIndex(frame.expectedCloser)]++;
+            chainCloserCounts[closerIndex(frame.requireExpectedCloser())]++;
             if (entry.isUnmatched() && frame.depthPoisonLine == 0) {
                 frame.depthPoisonLine = rejectionLine;
             }
@@ -2872,7 +2878,7 @@ public final class GdScriptParser {
         // opener's cached minima let the same checks bound the rest of its span.
         var unpushed = mayYieldColon && outermostFact != null
                 ? new LocalDelimiterStack(false, false, outermostFact.effectiveRecoveryEnd(),
-                        outermost.indentBaseline + 1, suiteBaseline)
+                outermost.indentBaseline + 1, suiteBaseline)
                 : new LocalDelimiterStack(false, mayYieldColon);
         var lambdaHeader = LocalLambdaHeader.NONE;
         NodePathState localNodePath = null;
@@ -2927,9 +2933,10 @@ public final class GdScriptParser {
                     while (true) {
                         var entry = chain.removeFirst();
                         var frame = entry.frame();
-                        chainCloserCounts[closerIndex(frame.expectedCloser)]--;
+                        var expectedCloser = frame.requireExpectedCloser();
+                        chainCloserCounts[closerIndex(expectedCloser)]--;
                         poisonedBracketOpenerLookups++;
-                        var exact = frame.expectedCloser == type;
+                        var exact = expectedCloser == type;
                         popPoisonedFrame(frame, exact ? current.startByte() : extentEnd());
                         if (exact) {
                             if (frame == targetFrame) {
@@ -2947,7 +2954,8 @@ public final class GdScriptParser {
                 } else {
                     var entry = chain.removeFirst();
                     var frame = entry.frame();
-                    chainCloserCounts[closerIndex(frame.expectedCloser)]--;
+                    chainCloserCounts[closerIndex(frame.requireExpectedCloser())]--;
+                    frame.replacedCloser = true;
                     popPoisonedFrame(frame, current.startByte());
                 }
                 advance();
@@ -2989,8 +2997,8 @@ public final class GdScriptParser {
             if (type == GdTokenType.COLON && !lambdaColon && mayYieldColon
                     && !unpushed.hasMatchingOpener(GdTokenType.BRACE_CLOSE)
                     && (dictPatternMayYieldColon
-                        || !hasPoisonedIndexedCloser(chainCloserCounts, closerIndex(GdTokenType.BRACE_CLOSE)))
-                    && !unpushed.hasVerifiedCloserAfter(current.startByte())) {
+                    || !hasPoisonedIndexedCloser(chainCloserCounts, closerIndex(GdTokenType.BRACE_CLOSE)))
+                    && unpushed.isSeparatorExposed(current.startByte())) {
                 break;
             }
             advance();
@@ -3039,7 +3047,7 @@ public final class GdScriptParser {
             case SLASH -> path == NodePathState.START || path == NodePathState.NODE_NAME ? NodePathState.SLASH : null;
             default -> path != null && path != NodePathState.NODE_NAME
                     && (isNodeName(current)
-                        || (current.type() == GdTokenType.LITERAL && current.literalKind() == GdLiteralKind.STRING))
+                    || (current.type() == GdTokenType.LITERAL && current.literalKind() == GdLiteralKind.STRING))
                     ? NodePathState.NODE_NAME : null;
         };
     }
@@ -3114,13 +3122,14 @@ public final class GdScriptParser {
         }
         if (isCloserToken(current.type())) {
             settlePendingLexicalErrorsOnAdvance(true);
+            frame.replacedCloser = true;
             popStructuralFrame(frame);
             if (frame.ownsMultilineFrame) {
                 popMultiline(frame.recordCommentSpan, current.startByte());
             }
             recoveryTracker.emitError(
                     "Expected \"%s\" to close %s, found \"%s\" instead.".formatted(
-                            Objects.requireNonNull(frame.expectedCloser).displayName(),
+                            frame.requireExpectedCloser().displayName(),
                             frame.constructDescription,
                             current.type().displayName()),
                     tokenRange(current),
@@ -3196,8 +3205,7 @@ public final class GdScriptParser {
     private @NotNull ErrorExpression slotMarker(ParseOutcome<?> outcome, int slotStartByte, String slotName) {
         var end = extentEnd();
         return switch (outcome) {
-            case ParseOutcome.Missing<?> _ ->
-                    new ErrorExpression(CstIssueKind.MISSING, slotName, "", range(end, end));
+            case ParseOutcome.Missing<?> _ -> new ErrorExpression(CstIssueKind.MISSING, slotName, "", range(end, end));
             case ParseOutcome.Failed<?> _ -> {
                 var start = Math.min(slotStartByte, end);
                 yield new ErrorExpression(CstIssueKind.ERROR, DIAGNOSTIC_NODE_TYPE,
@@ -3560,7 +3568,7 @@ public final class GdScriptParser {
                 if (enclosingCommaOwner == null) {
                     enclosingCommaOwner = hasCommaOwningAncestor();
                 }
-                if (enclosingCommaOwner && !localDelimiters.hasVerifiedCloserAfter(current.startByte())) {
+                if (enclosingCommaOwner && localDelimiters.isSeparatorExposed(current.startByte())) {
                     lambdaEnded |= inLambda;
                     break;
                 }
@@ -3768,14 +3776,10 @@ public final class GdScriptParser {
         return false;
     }
 
-    /// Skips pending grouping-internal comments at the cursor head. Returns the number skipped.
-    private int skipGroupingInternalComments() {
-        var skipped = 0;
+    private void skipGroupingInternalComments() {
         while (commentCursor < comments.size() && isGroupingInternal(comments.get(commentCursor))) {
             commentCursor++;
-            skipped++;
         }
-        return skipped;
     }
 
     private boolean isStatementEndToken() {
@@ -3921,7 +3925,7 @@ public final class GdScriptParser {
                     }
                     if (current.type() == GdTokenType.COMMA
                             && hasCommaOwningAncestor()
-                            && !localDelimiters.hasVerifiedCloserAfter(current.startByte())) {
+                            && localDelimiters.isSeparatorExposed(current.startByte())) {
                         if (inLambda) {
                             lambdaEnded = true;
                         }
@@ -3976,7 +3980,7 @@ public final class GdScriptParser {
     /// flushed before the statement that follows them, preserving source order.
     private @NotNull List<Statement> parseProgram(boolean leadingPendingSync) {
         var rootFrame = pushStructuralFrame(StructuralFrame.nonBracketed(
-                StructuralRole.CLASS_BODY, 0, 0, true, false, "script body"));
+                StructuralRole.CLASS_BODY, 0, 0, true, "script body"));
         rootFrame.pendingSync = leadingPendingSync;
         try {
             var statements = new ArrayList<Statement>();
@@ -3994,8 +3998,8 @@ public final class GdScriptParser {
                         statements.addAll(publishPendingAnnotationPrefix(ann.range().startByte()));
                         bindRecoveryOwner(parsed.targetFrame(), ann);
                         statements.add(ann);
-                        if (!isWarningIgnoreRegionDirective(ann.name())) {
-                            canHaveClassOrExtends = false;
+                        canHaveClassOrExtends = isWarningIgnoreRegionDirective(ann.name());
+                        if (!canHaveClassOrExtends) {
                             break;
                         }
                     } else if (kinds != -1 && (kinds & ANN_SCRIPT) != 0 && (kinds & ANN_CLASS) == 0) {
@@ -4183,7 +4187,7 @@ public final class GdScriptParser {
             firstToken = previous;
             if (previous.literalKind() != GdLiteralKind.STRING) {
                 emitInCurrentFrameOrLegacy("Only strings or identifiers can be used after \"extends\", found \"%s\" instead."
-                        .formatted(variantTypeName(previous.literalKind())),
+                                .formatted(variantTypeName(previous.literalKind())),
                         DiagnosticCodes.SYNTAX_UNEXPECTED_TOKEN);
             }
             if (!match(GdTokenType.PERIOD)) {
@@ -4556,7 +4560,7 @@ public final class GdScriptParser {
                 ? lineIndentOf(current.startByte())
                 : 0;
         var classFrame = pushStructuralFrame(StructuralFrame.nonBracketed(
-                StructuralRole.CLASS_BODY, start, bodyLayoutBaseline, multiline, false, "class body"));
+                StructuralRole.CLASS_BODY, start, bodyLayoutBaseline, multiline, "class body"));
         var previousClassBodyRecoveryFrame = classBodyRecoveryFrame;
         classBodyRecoveryFrame = classBodyFrame;
         var bodyHeaderFrames = new ArrayList<RecoveryTransactionTracker.ProvisionalFrame>();
@@ -4671,10 +4675,6 @@ public final class GdScriptParser {
     /// `forLambda` mirrors the vendor's `p_for_lambda`: the loop also stops when a lambda-end is
     /// pending, the closing DEDENT becomes optional in that case, and `lambdaEnded` is raised when
     /// the suite finishes so the enclosing statement ends without a newline token.
-    private @NotNull SuiteResult parseSuiteWithLayout(String context, boolean forLambda) {
-        return parseSuiteWithLayout(context, forLambda, false, false);
-    }
-
     private @NotNull SuiteResult parseSuiteWithLayout(String context, boolean forLambda, boolean consumedNewline,
                                                       boolean accessorHeader) {
         // Depth guard: nested control-flow suites recurse via parseStatement. The rejected
@@ -4747,7 +4747,7 @@ public final class GdScriptParser {
             commentCursor++;
         }
         var suiteFrame = pushStructuralFrame(StructuralFrame.nonBracketed(
-                StructuralRole.SUITE, blockStart, suiteLayoutBaseline, multiline, false, context));
+                StructuralRole.SUITE, blockStart, suiteLayoutBaseline, multiline, context));
         var previousSuiteFallback = suiteBodyFallbackFrame;
         // Even a rejected accessor can retain a lambda through a recovery annotation.
         // Only final reachability can decide which of these provisional frames survive.
@@ -4901,8 +4901,8 @@ public final class GdScriptParser {
                                 || (isCloserToken(current.type()) && hasMatchingAncestorCloser(current.type()));
                         if (potentialOuterBoundary
                                 && (hasExitedSubsuiteOpener(localParens, remainingDepth)
-                                        || hasExitedSubsuiteOpener(localBrackets, remainingDepth)
-                                        || hasExitedSubsuiteOpener(localBraces, remainingDepth))) {
+                                || hasExitedSubsuiteOpener(localBrackets, remainingDepth)
+                                || hasExitedSubsuiteOpener(localBraces, remainingDepth))) {
                             var enclosingDelimiter = enclosingLambdaDelimiterFrame();
                             var ancestorCloserMissing = enclosingDelimiter != null
                                     && isOracleCloserMissing(enclosingDelimiter.openerStartByte);
@@ -4976,8 +4976,8 @@ public final class GdScriptParser {
                     var currentTypeIsTypeColon = false;
                     if (atStatementStart && localOpenersEmpty
                             && (currentType == GdTokenType.VAR
-                                    || currentType == GdTokenType.CONST
-                                    || currentType == GdTokenType.FOR)) {
+                            || currentType == GdTokenType.CONST
+                            || currentType == GdTokenType.FOR)) {
                         declTypeColonEligible = true;
                     }
                     switch (currentType) {
@@ -5000,9 +5000,9 @@ public final class GdScriptParser {
                         case COLON -> {
                             var isTypeColon = isIdentifier(requirePreviousToken())
                                     && ((localOpenersEmpty && declTypeColonEligible)
-                                            || (!localParens.isEmpty()
-                                                    && localBrackets.isEmpty()
-                                                    && localBraces.isEmpty()));
+                                    || (!localParens.isEmpty()
+                                    && localBrackets.isEmpty()
+                                    && localBraces.isEmpty()));
                             currentTypeIsTypeColon = isTypeColon;
                             declTypeColonEligible = false;
                             if (annotationPrefixState != 2) {
@@ -5419,10 +5419,10 @@ public final class GdScriptParser {
     private boolean isGenuineReturnStatementEnd() {
         return !hasCurrentLogicalLineLexicalErrors()
                 && (isStatementEndToken()
-                        || isAtInlinePropertySuiteEnd()
-                        || check(GdTokenType.DEDENT)
-                        || lambdaEnded
-                        || (inLambda && isVirtualLambdaBoundary()));
+                || isAtInlinePropertySuiteEnd()
+                || check(GdTokenType.DEDENT)
+                || lambdaEnded
+                || (inLambda && isVirtualLambdaBoundary()));
     }
 
     /// Consumes a malformed non-expression fragment on the current `return` statement up to the
@@ -5442,14 +5442,14 @@ public final class GdScriptParser {
             }
             if (localDelimiters.isEmpty()
                     && ((current.startLine() > drainLine
-                                    && !currentFollowedContinuation
-                                    && !(currentPrecedingErrors != null && currentPrecedingErrors.followedContinuation()))
-                            || isAtUnclosedMultilineStop())) {
+                    && !currentFollowedContinuation
+                    && !(currentPrecedingErrors != null && currentPrecedingErrors.followedContinuation()))
+                    || isAtUnclosedMultilineStop())) {
                 break;
             }
             if (current.type() == GdTokenType.COMMA
                     && hasCommaOwningAncestor()
-                    && !localDelimiters.hasVerifiedCloserAfter(current.startByte())) {
+                    && localDelimiters.isSeparatorExposed(current.startByte())) {
                 break;
             }
             if (isCloserToken(current.type())
@@ -5473,8 +5473,8 @@ public final class GdScriptParser {
                     && currentPrecedingErrors != null
                     && currentPrecedingErrors != initialLexicalBatch
                     && (currentPrecedingErrors.firstStartLine() <= previous.endLine()
-                            || currentPrecedingErrors.followedContinuation()
-                            || currentFollowedContinuation)) {
+                    || currentPrecedingErrors.followedContinuation()
+                    || currentFollowedContinuation)) {
                 var trailingBatch = currentPrecedingErrors;
                 var active = recoveryTracker.activeFrame();
                 if (active != null) {
@@ -5740,12 +5740,10 @@ public final class GdScriptParser {
                 var expressionOutcome = parseExpression(true);
                 var expressionFrame = popRecoveryOwner();
                 switch (expressionOutcome) {
+                    // The extent includes consumed grouping delimiters omitted by the inner node.
                     case ParseOutcome.Ok<Expression> _, ParseOutcome.EnclosedDamage<Expression> _,
-                         ParseOutcome.Damaged<Expression> _ -> {
-                        // Every carried node survives; finishStatement diagnoses any unparsed tail.
-                        // The span includes consumed grouping delimiters omitted by the inner node.
-                        result = finishExpressionStatement(expressionOutcome.valueOrThrow(), extentEnd(), expressionFrame);
-                    }
+                         ParseOutcome.Damaged<Expression> _ ->
+                            result = finishExpressionStatement(expressionOutcome.valueOrThrow(), extentEnd(), expressionFrame);
                     case ParseOutcome.Failed<Expression> _ -> {
                         // The root cause was already reported inside; no generic message here.
                         discardFailedStatement();
@@ -6269,7 +6267,7 @@ public final class GdScriptParser {
             }
         }
         var matchBodyFrame = pushStructuralFrame(StructuralFrame.nonBracketed(
-                StructuralRole.MATCH_BODY, matchBodyStart, matchLayoutBaseline, true, false, "match body"));
+                StructuralRole.MATCH_BODY, matchBodyStart, matchLayoutBaseline, true, "match body"));
         try {
             while (!check(GdTokenType.DEDENT) && !isAtEnd()) {
                 var loopStart = current;
@@ -6490,13 +6488,13 @@ public final class GdScriptParser {
             var sectionConsumedAny = current != sectionStartToken;
             var alreadyAtLineBoundary = isAtEnd()
                     || (sectionConsumedAny
-                            && (previous.type() == GdTokenType.NEWLINE
-                                    || previous.type() == GdTokenType.DEDENT))
+                    && (previous.type() == GdTokenType.NEWLINE
+                    || previous.type() == GdTokenType.DEDENT))
                     || lambdaEnded
                     || (hasGuard && current.type() != GdTokenType.NEWLINE
-                            && currentLogicalStartLine > Math.max(
-                                    guard.range().endPoint().row() + 1,
-                                    requirePreviousToken().endLine()));
+                    && currentLogicalStartLine > Math.max(
+                    guard.range().endPoint().row() + 1,
+                    requirePreviousToken().endLine()));
             if (lambdaEnded) {
                 lambdaEnded = false;
             }
@@ -6664,7 +6662,6 @@ public final class GdScriptParser {
                 if (hasCurrentSlotLexicalErrors()) {
                     var errExpr = claimLexicalErrorSlotValue(previous.endByte(), false);
                     if (firstRestToken != null && !reportedRestNotLast) {
-                        reportedRestNotLast = true;
                         recoveryTracker.emitError(
                                 "The \"..\" pattern must be the last element in the pattern array.",
                                 tokenRange(firstRestToken),
@@ -6754,7 +6751,6 @@ public final class GdScriptParser {
                 if (hasCurrentSlotLexicalErrors()) {
                     var key = claimLexicalErrorSlotValue(previous.endByte(), false);
                     if (firstRestToken != null && !reportedRestNotLast) {
-                        reportedRestNotLast = true;
                         recoveryTracker.emitError(
                                 "The \"..\" pattern must be the last element in the pattern dictionary.",
                                 tokenRange(firstRestToken),
@@ -7073,8 +7069,7 @@ public final class GdScriptParser {
             case "rpc" -> ANN_FUNCTION;
             case "export_category", "export_group", "export_subgroup" -> ANN_STANDALONE;
             case "warning_ignore" -> ANN_CLASS_LEVEL | ANN_STATEMENT;
-            case "warning_ignore_start", "warning_ignore_restore" ->
-                    ANN_STANDALONE | ANN_CLASS_LEVEL | ANN_STATEMENT;
+            case "warning_ignore_start", "warning_ignore_restore" -> ANN_STANDALONE | ANN_CLASS_LEVEL | ANN_STATEMENT;
             default -> -1;
         };
     }
@@ -7086,7 +7081,7 @@ public final class GdScriptParser {
     private void emitInvalidAnnotationLevel(@NotNull ParsedAnnotation parsed, boolean scriptOnlyHint) {
         var message = scriptOnlyHint
                 ? "Annotation \"@%s\" must be at the top of the script, before \"extends\" and \"class_name\"."
-                .formatted(parsed.statement().name())
+                  .formatted(parsed.statement().name())
                 : "Annotation \"@%s\" is not allowed in this level.".formatted(parsed.statement().name());
         recoveryTracker.emitError(
                 message,
@@ -7153,7 +7148,7 @@ public final class GdScriptParser {
                     var msg = args.isEmpty()
                             ? "Annotation \"@icon\" requires at least 1 arguments, but 0 were given."
                             : "Annotation \"@icon\" requires at most 1 arguments, but %d were given."
-                            .formatted(args.size());
+                              .formatted(args.size());
                     recoveryTracker.emitError(
                             msg,
                             ann.range(),
@@ -7222,7 +7217,7 @@ public final class GdScriptParser {
                     var msg = args.isEmpty()
                             ? "Annotation \"@export_category\" requires at least 1 arguments, but 0 were given."
                             : "Annotation \"@export_category\" requires at most 1 arguments, but %d were given."
-                            .formatted(args.size());
+                              .formatted(args.size());
                     recoveryTracker.emitError(
                             msg,
                             ann.range(),
@@ -7237,9 +7232,9 @@ public final class GdScriptParser {
                 if (args.isEmpty() || args.size() > 2) {
                     var msg = args.isEmpty()
                             ? "Annotation \"@%s\" requires at least 1 arguments, but 0 were given."
-                            .formatted(ann.name())
+                              .formatted(ann.name())
                             : "Annotation \"@%s\" requires at most 2 arguments, but %d were given."
-                            .formatted(ann.name(), args.size());
+                              .formatted(ann.name(), args.size());
                     recoveryTracker.emitError(
                             msg,
                             ann.range(),
@@ -7369,7 +7364,6 @@ public final class GdScriptParser {
                 continue;
             }
             if (i >= body.length()) {
-                prevSurrogate = 0;
                 break;
             }
             var code = body.codePointAt(i);
@@ -7407,18 +7401,13 @@ public final class GdScriptParser {
                 case '\r' -> {
                     if (i < body.length() && body.charAt(i) == '\n') {
                         i++;
-                        validEscape = false;
                     } else if (i < body.length()) {
                         var nextCp = body.codePointAt(i);
-                        prevSurrogate = 0;
                         sb.append('\\').appendCodePoint(nextCp);
                         i += Character.charCount(nextCp);
-                        validEscape = false;
-                    } else {
-                        validEscape = false;
                     }
+                    validEscape = false;
                 }
-                case '\n' -> validEscape = false;
                 default -> validEscape = false;
             }
             if (!validEscape) {
@@ -7555,14 +7544,14 @@ public final class GdScriptParser {
     private @NotNull ParseOutcome<ParsedType> parseTypeInternal(boolean allowVoid) {
         // Container types recurse (`Array[...]`); the rejection of *nested* containers happens
         // only after the recursive call returns, so the recursion itself needs the guard.
-        if (nestingBudgetExceeded || !enterNestingLevel()) {
-            return ParseOutcome.failed();
+        if (!nestingBudgetExceeded && enterNestingLevel()) {
+            try {
+                return parseTypeInternalImpl(allowVoid);
+            } finally {
+                exitNestingLevel();
+            }
         }
-        try {
-            return parseTypeInternalImpl(allowVoid);
-        } finally {
-            exitNestingLevel();
-        }
+        return ParseOutcome.failed();
     }
 
     private boolean shouldContinueDictionaryTypeComma(@NotNull StructuralFrame typeBracketFrame) {
@@ -7649,7 +7638,6 @@ public final class GdScriptParser {
                 argCount++;
                 if (!canContinueBracketedList(typeBracketFrame)
                         || !typeBracketFrame.allowsTypeComma || argCount >= 2) {
-                    typeBracketFrame.separatorPhase = SeparatorPhase.NONE;
                     break;
                 }
                 typeBracketFrame.separatorPhase = SeparatorPhase.EXPECT_SEPARATOR_OR_CLOSER;
@@ -7690,7 +7678,7 @@ public final class GdScriptParser {
     /// Keeps a declaration or iterator's parsed type fragment. Only a truly untouched type slot
     /// needs a context diagnostic; an invalid type with no usable fragment remains absent.
     private @Nullable TypeRef absorbType(@NotNull ParseOutcome<ParsedType> outcome, @NotNull GdToken introducer,
-                                        @NotNull String message, @NotNull String code) {
+                                         @NotNull String message, @NotNull String code) {
         return switch (outcome) {
             case ParseOutcome.Ok<ParsedType> _, ParseOutcome.EnclosedDamage<ParsedType> _,
                  ParseOutcome.Damaged<ParsedType> _ -> outcome.valueOrThrow().ref();
@@ -7889,7 +7877,7 @@ public final class GdScriptParser {
     private @NotNull PropertyParseResult parseProperty(boolean needIndent) {
         if (needIndent
                 && !consume(GdTokenType.INDENT, "Expected indented block for property after \":\".",
-                        DiagnosticCodes.SYNTAX_UNEXPECTED_TOKEN)) {
+                DiagnosticCodes.SYNTAX_UNEXPECTED_TOKEN)) {
             return new PropertyParseResult(previous.endByte(), null, List.of(), List.of());
         }
 
@@ -8032,7 +8020,7 @@ public final class GdScriptParser {
                         // Unless the suite yielded a comma, its parser already ended this inline property.
                         if (!needIndent && drained.parsedSuite()
                                 && !(check(GdTokenType.COMMA) && previous.type() != GdTokenType.NEWLINE
-                                        && previous.type() != GdTokenType.DEDENT)) {
+                                && previous.type() != GdTokenType.DEDENT)) {
                             endedByRejectedSuite = true;
                             break;
                         }
@@ -8110,6 +8098,11 @@ public final class GdScriptParser {
             boolean allowNestedSuite, boolean stopAtComma, boolean rejectedBlock
     ) {
         var end = previous.endByte();
+        // The drain may also consume a body. Only the very first '(' belongs to the rejected header.
+        var keyword = previous;
+        var opener = current;
+        var rejectedSlot = rejectedBlock && anchorBuilder != null && check(GdTokenType.PARENTHESIS_OPEN)
+                ? anchorBuilder.reserve() : -1;
         var consumedAny = false;
         var localIndents = 0;
         var localParens = 0;
@@ -8149,6 +8142,10 @@ public final class GdScriptParser {
                 case PARENTHESIS_CLOSE -> {
                     if (localParens > 0) {
                         localParens--;
+                        if (localParens == 0 && rejectedSlot >= 0) {
+                            finishRejectedParameters(rejectedSlot, keyword, opener, current);
+                            rejectedSlot = -1;
+                        }
                     }
                 }
                 case BRACKET_OPEN -> localBrackets++;
@@ -8170,6 +8167,9 @@ public final class GdScriptParser {
             consumedAny = true;
             end = Math.max(end, previous.endByte());
         }
+        if (rejectedSlot >= 0) {
+            finishRejectedParameters(rejectedSlot, keyword, opener, current);
+        }
         if (!consumedAny && check(GdTokenType.SEMICOLON)) {
             advance();
             end = Math.max(end, previous.endByte());
@@ -8190,12 +8190,38 @@ public final class GdScriptParser {
         // Only the surrounding accessor list owns top-level commas; well-formed nested
         // expressions keep consuming their own separator tokens.
         var frame = pushStructuralFrame(StructuralFrame.nonBracketed(
-                StructuralRole.PROPERTY_ACCESSORS, current.startByte(), 0, false, false, "property accessor list"));
+                StructuralRole.PROPERTY_ACCESSORS, current.startByte(), 0, false, "property accessor list"));
         try {
             return parseIsolatedSuite("invalid property accessor").endByte();
         } finally {
             popStructuralFrame(frame);
         }
+    }
+
+    private void finishRejectedParameters(int slot, GdToken keyword, GdToken opener, GdToken limit) {
+        var kind = keyword.source().equals("set") ? PropertyAccessor.Kind.SET : PropertyAccessor.Kind.GET;
+        // Local counters ignore mismatched delimiters. The token view can close the frame sooner.
+        Objects.requireNonNull(anchorBuilder).complete(slot, new AccessorParameters(opener.startByte(),
+                keyword.startByte(), kind, limit.startByte(), AccessorParameters.End.REJECTED_LIMIT));
+    }
+
+    private boolean closeAccessorParameters(StructuralFrame frame, int slot, GdToken keyword, PropertyAccessor.Kind kind) {
+        var matched = consumeCloser(frame);
+        if (slot >= 0) {
+            // Depth recovery can skip several tokens before settling this parameter list.
+            var boundary = matched || frame.replacedCloser ? previous : current;
+            var end = matched ? AccessorParameters.End.MATCHED
+                    : frame.replacedCloser ? AccessorParameters.End.REPLACED
+                      : switch (boundary.type()) {
+                case EOF -> AccessorParameters.End.EOF;
+                case NEWLINE -> boundary.startByte() == boundary.endByte()
+                                ? AccessorParameters.End.EOF : AccessorParameters.End.NEWLINE;
+                default -> AccessorParameters.End.RECOVERY;
+            };
+            Objects.requireNonNull(anchorBuilder).complete(slot, new AccessorParameters(frame.openerStartByte,
+                    keyword.startByte(), kind, boundary.startByte(), end));
+        }
+        return matched;
     }
 
     private record PropertyAccessorOutcome(int endByte, boolean completeHeader, @Nullable PropertyAccessor accessor) {
@@ -8225,6 +8251,7 @@ public final class GdScriptParser {
         if (setter) {
             StructuralFrame setterParamFrame = null;
             var hasOpen = match(GdTokenType.PARENTHESIS_OPEN);
+            var slot = hasOpen && indented && anchorBuilder != null ? anchorBuilder.reserve() : -1;
             if (hasOpen) {
                 setterParamFrame = pushBracketedFrame(
                         StructuralRole.PARAMETER_LIST,
@@ -8247,11 +8274,12 @@ public final class GdScriptParser {
             if (hasParamName) {
                 parameter = new Parameter(previous.source(), null, null, false, tokenRange(previous));
             }
-            var hasClose = setterParamFrame != null && consumeCloser(setterParamFrame);
+            var hasClose = setterParamFrame != null && closeAccessorParameters(setterParamFrame, slot, keyword, kind);
             var hasColon = consume(GdTokenType.COLON, "Expected \":\" after \")\".",
                     DiagnosticCodes.PROPERTY_INVALID_ACCESSOR);
             completeHeader = hasOpen && hasParamName && hasClose && hasColon;
         } else if (match(GdTokenType.PARENTHESIS_OPEN)) {
+            var slot = indented && anchorBuilder != null ? anchorBuilder.reserve() : -1;
             var getterParamFrame = pushBracketedFrame(
                     StructuralRole.PARAMETER_LIST,
                     GdTokenType.PARENTHESIS_OPEN,
@@ -8264,7 +8292,7 @@ public final class GdScriptParser {
                     DiagnosticCodes.MISSING_CLOSER_PARAMETER_LIST,
                     DiagnosticCodes.MISMATCHED_CLOSER_PARAMETER_LIST
             );
-            var hasClose = consumeCloser(getterParamFrame);
+            var hasClose = closeAccessorParameters(getterParamFrame, slot, keyword, kind);
             var hasColon = consume(GdTokenType.COLON, "Expected \":\" after \"get()\".",
                     DiagnosticCodes.PROPERTY_INVALID_ACCESSOR);
             completeHeader = hasClose && hasColon;
@@ -8273,6 +8301,9 @@ public final class GdScriptParser {
                     DiagnosticCodes.PROPERTY_INVALID_ACCESSOR);
         }
         var retain = indented && completeHeader;
+        if (retain && anchorBuilder != null) {
+            anchorBuilder.add(new AccessorBodyColon(previous.startByte(), keyword.startByte(), kind));
+        }
         var suite = parseIsolatedSuite(setter ? "setter declaration" : "getter declaration");
         if (!retain) {
             return new PropertyAccessorOutcome(suite.endByte(), completeHeader, null);
@@ -8321,15 +8352,8 @@ public final class GdScriptParser {
     }
 
     /// Shared name-plus-optional-type prefix of constants and parameters. The name token is
-    /// already consumed; a `:` immediately followed by `=` is an inferred type.
-    private @NotNull NamedType parseNameAndType(
-            @NotNull String typeFacet,
-            @NotNull String missingTypeCode
-    ) {
-        return parseNameAndType(typeFacet, null, null, missingTypeCode);
-    }
-
-    /// Parses a parameter or signal type without letting its annotation steal a suite colon.
+    /// already consumed; `:=` infers the type. A damaged parameter list must leave the
+    /// enclosing suite's colon for its owner.
     private @NotNull NamedType parseNameAndType(
             @NotNull String typeFacet,
             @Nullable StructuralFrame enclosingParamList,
@@ -8494,7 +8518,7 @@ public final class GdScriptParser {
                 DiagnosticCodes.SYNTAX_UNEXPECTED_TOKEN)) {
             return null;
         }
-        var named = parseNameAndType("constant.type", DiagnosticCodes.MISSING_TYPE_CONSTANT);
+        var named = parseNameAndType("constant.type", null, null, DiagnosticCodes.MISSING_TYPE_CONSTANT);
 
         Expression value;
         RecoveryTransactionTracker.ProvisionalFrame valueFrame;
@@ -8653,13 +8677,14 @@ public final class GdScriptParser {
                         }
                     }
                 }
-                if (!advanceSeparatedList(paramListFrame, itemStart, previous,
+                if (advanceSeparatedList(paramListFrame, itemStart, previous,
                         recoveryTracker.diagnosticCount() > diagBefore, this::isSignalParameterStarter)) {
-                    if (isAtUnclosedMultilineStop() || isAtEnd() || check(GdTokenType.DEDENT)) {
-                        claimInScopeMultilineLexicalErrorsWithoutSlot();
-                    }
-                    break;
+                    continue;
                 }
+                if (isAtUnclosedMultilineStop() || isAtEnd() || check(GdTokenType.DEDENT)) {
+                    claimInScopeMultilineLexicalErrorsWithoutSlot();
+                }
+                break;
             } while (true);
             if (isAtUnclosedMultilineStop() || isAtEnd() || check(GdTokenType.DEDENT)) {
                 claimInScopeMultilineLexicalErrorsWithoutSlot();
@@ -8867,9 +8892,9 @@ public final class GdScriptParser {
         var end = Math.max(body.range().endByte(), headerEnd);
         Statement functionNode = name.equals("_init")
                 ? new ConstructorDeclaration(signature.parameters(), signature.returnType(),
-                        body, range(start, end))
+                body, range(start, end))
                 : new FunctionDeclaration(name, signature.parameters(), signature.returnType(),
-                        isStatic, body, range(start, end));
+                isStatic, body, range(start, end));
         if (nameFrame != null) {
             bindRecoveryOwner(nameFrame, functionNode);
         }
@@ -8985,13 +9010,14 @@ public final class GdScriptParser {
                             }
                         }
                     }
-                    if (!advanceSeparatedList(paramListFrame, itemStart, previous,
+                    if (advanceSeparatedList(paramListFrame, itemStart, previous,
                             recoveryTracker.diagnosticCount() > diagBefore, this::isFunctionParameterStarter)) {
-                        if (isAtUnclosedMultilineStop() || isAtEnd() || check(GdTokenType.DEDENT)) {
-                            claimInScopeMultilineLexicalErrorsWithoutSlot();
-                        }
-                        break;
+                        continue;
                     }
+                    if (isAtUnclosedMultilineStop() || isAtEnd() || check(GdTokenType.DEDENT)) {
+                        claimInScopeMultilineLexicalErrorsWithoutSlot();
+                    }
+                    break;
                 } while (true);
             }
             if (isAtUnclosedMultilineStop() || isAtEnd() || check(GdTokenType.DEDENT)) {
@@ -9020,7 +9046,7 @@ public final class GdScriptParser {
         // (the vendor reports but still parses the body afterwards).
         var hasBody = forLambda
                 ? consume(GdTokenType.COLON, "Expected \":\" after lambda declaration.",
-                        DiagnosticCodes.MISSING_SEPARATOR_SUITE_COLON)
+                DiagnosticCodes.MISSING_SEPARATOR_SUITE_COLON)
                 : match(GdTokenType.COLON);
         return new FunctionSignature(List.copyOf(parameters), returnType, returnTypeFrame, hasReturnTypeDamage, hasBody);
     }
@@ -9062,7 +9088,7 @@ public final class GdScriptParser {
         }
 
         var lambdaFrame = pushStructuralFrame(StructuralFrame.nonBracketed(
-                StructuralRole.LAMBDA, start, lineIndentOf(start), false, false, "lambda expression"));
+                StructuralRole.LAMBDA, start, lineIndentOf(start), false, "lambda expression"));
         var multilineContext = !multilineStack.isEmpty() && multilineStack.peekLast();
         // Isolate the lambda body from any enclosing multiline mode (vendor push_multiline(false)).
         pushMultiline(false);
@@ -9138,7 +9164,7 @@ public final class GdScriptParser {
                 // the enclosing container's continuation.
                 body = new Block(List.of(), range(headerEnd, headerEnd));
             } else {
-                var bodySuite = parseSuiteWithLayout("lambda declaration", true);
+                var bodySuite = parseSuiteWithLayout("lambda declaration", true, false, false);
                 body = bodySuite.block();
                 bodyLayoutFrame = bodySuite.layoutFrame();
             }
@@ -9749,7 +9775,7 @@ public final class GdScriptParser {
                 if (hasSeparator
                         || claimedKeyLexical
                         || !(keyOutcome instanceof ParseOutcome.Missing<Expression>
-                                && valueOutcome instanceof ParseOutcome.Missing<Expression>)) {
+                        && valueOutcome instanceof ParseOutcome.Missing<Expression>)) {
                     hasChildDamage |= !(valueOutcome instanceof ParseOutcome.Ok<Expression>);
                     // Entry edges span the consumed text: a grouping `(`/`)` around a key belongs to
                     // the entry even though the unwrapped key node starts inside it, and a zero-width
@@ -9792,16 +9818,14 @@ public final class GdScriptParser {
     /// `GetNodeExpression.sourceText` contract.
     private @NotNull ParseOutcome<Expression> parseGetNodeExpression() {
         var startToken = previous;
-        if (!isNodeName(current) && current.type() != GdTokenType.LITERAL
-                && current.type() != GdTokenType.SLASH && current.type() != GdTokenType.PERCENT) {
+        var validStart = switch (current.type()) {
+            case LITERAL -> current.literalKind() == GdLiteralKind.STRING;
+            case SLASH, PERCENT -> true;
+            default -> isNodeName(current);
+        };
+        if (!validStart) {
             emitInCurrentFrameOrLegacy("Expected node path as string or identifier after \"%s\"."
-                    .formatted(startToken.type().displayName()),
-                    DiagnosticCodes.NODE_PATH_INVALID);
-            return ParseOutcome.failed();
-        }
-        if (current.type() == GdTokenType.LITERAL && current.literalKind() != GdLiteralKind.STRING) {
-            emitInCurrentFrameOrLegacy("Expected node path as string or identifier after \"%s\"."
-                    .formatted(startToken.type().displayName()),
+                            .formatted(startToken.type().displayName()),
                     DiagnosticCodes.NODE_PATH_INVALID);
             return ParseOutcome.failed();
         }
@@ -9840,7 +9864,7 @@ public final class GdScriptParser {
                         default -> "$";
                     };
                     emitInCurrentFrameOrLegacy("Expected node path as string or identifier after \"%s\"."
-                            .formatted(after),
+                                    .formatted(after),
                             DiagnosticCodes.NODE_PATH_INVALID);
                     return ParseOutcome.failed();
                 }
@@ -9850,8 +9874,8 @@ public final class GdScriptParser {
                 state = NodePathState.NODE_NAME;
             } else if (!check(GdTokenType.SLASH) && !check(GdTokenType.PERCENT)) {
                 emitInCurrentFrameOrLegacy("Unexpected \"%s\" in node path.".formatted(
-                        current.type() == GdTokenType.IDENTIFIER ? current.source()
-                                : current.type().displayName()),
+                                current.type() == GdTokenType.IDENTIFIER ? current.source()
+                                        : current.type().displayName()),
                         DiagnosticCodes.NODE_PATH_INVALID);
                 return ParseOutcome.failed();
             }
@@ -9993,13 +10017,14 @@ public final class GdScriptParser {
     /// outcome damaged.
     private @NotNull ParseOutcome<Expression> parseUnaryOperator() {
         var operator = previous;
-        var isTightSignedNumber = (operator.type() == GdTokenType.PLUS || operator.type() == GdTokenType.MINUS)
-                && operator.endByte() == current.startByte()
-                && current.type() == GdTokenType.LITERAL
-                && (current.literalKind() == GdLiteralKind.INTEGER
-                || (current.literalKind() == GdLiteralKind.FLOAT && !current.source().startsWith(".")));
         var operandPrecedence = switch (operator.type()) {
-            case PLUS, MINUS -> isTightSignedNumber ? Precedence.PRIMARY : Precedence.SIGN;
+            case PLUS, MINUS -> {
+                var tightNumber = operator.endByte() == current.startByte()
+                        && current.type() == GdTokenType.LITERAL
+                        && (current.literalKind() == GdLiteralKind.INTEGER
+                        || current.literalKind() == GdLiteralKind.FLOAT && !current.source().startsWith("."));
+                yield tightNumber ? Precedence.PRIMARY : Precedence.SIGN;
+            }
             case TILDE -> Precedence.BIT_NOT;
             case NOT, BANG -> Precedence.LOGIC_NOT;
             default -> throw new IllegalStateException(
@@ -10613,8 +10638,8 @@ public final class GdScriptParser {
                     || isAtUnclosedMultilineStop()
                     || isMultilineLineHeadIfStatement(current)
                     || (frame.role == StructuralRole.PARAMETER_LIST
-                            && (current.type() == GdTokenType.COLON || current.type() == GdTokenType.FORWARD_ARROW)
-                            && isParameterListUnclosed(frame))
+                    && (current.type() == GdTokenType.COLON || current.type() == GdTokenType.FORWARD_ARROW)
+                    && isParameterListUnclosed(frame))
                     || (!oracleMatched && current.startLine() > skipLine && !currentFollowedContinuation)) {
                 break;
             }
@@ -10627,7 +10652,7 @@ public final class GdScriptParser {
                 };
                 if ((localParens == 0 && localBrackets == 0 && localBraces == 0)
                         || (matchingLocalOpeners == 0
-                                && (current.type() == frame.expectedCloser || hasMatchingAncestorCloser(current.type())))) {
+                        && (current.type() == frame.expectedCloser || hasMatchingAncestorCloser(current.type())))) {
                     break;
                 }
             }
